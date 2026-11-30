@@ -384,6 +384,37 @@ def active_package(project: Path) -> dict | None:
     return None
 
 
+RISK_TAG_NAMES = ("security", "permission", "data_loss", "schema_migration", "external_contract", "privacy", "spec_change")
+RISK_TAG_ALIASES = {"migration": "schema_migration", "db_migration": "schema_migration", "schema": "schema_migration",
+                    "auth": "security", "authentication": "security", "authorization": "permission", "permissions": "permission",
+                    "dataloss": "data_loss", "delete": "data_loss", "deletion": "data_loss", "pii": "privacy"}
+
+
+def risk_tags(items) -> set[str]:
+    """위험 표기(자유 문자열 목록)를 구조화된 위험 태그 집합으로 정규화합니다(읽기 전용, 순수 함수).
+    `risk:data_loss,permission`·`data_loss`·`data-loss`·`DB migration`처럼 표현이 달라도 같은 태그가 됩니다.
+    알려진 태그·별칭이 아닌 문장(예: '계획에서 사용자 승인 지정')은 위험 태그가 아니므로 무시합니다."""
+    out: set[str] = set()
+    for x in items or []:
+        s = str(x or "").strip().lower()
+        if s.startswith("risk:"):
+            s = s[5:]
+        for tok in re.split(r"[\s,;/|:+]+", s):
+            tok = tok.strip().strip("()[]").replace("-", "_")
+            if tok in RISK_TAG_NAMES:
+                out.add(tok)
+            elif tok in RISK_TAG_ALIASES:
+                out.add(RISK_TAG_ALIASES[tok])
+            elif tok.replace("_", "") in RISK_TAG_ALIASES:
+                out.add(RISK_TAG_ALIASES[tok.replace("_", "")])
+    return out
+
+
+def required_risk_tags(approval_reasons) -> set[str]:
+    """배치의 사용자 승인 사유 중 실제 위험(risk:…)에서 나온 태그만. 계획·프로필 지정 같은 승인 방식 사유는 위험 태그가 아닙니다."""
+    return risk_tags([r for r in approval_reasons or [] if str(r).strip().lower().startswith("risk:")])
+
+
 def package_contract_valid(project: Path, pk: dict) -> bool:
     """계약 파일이 마지막 계약 승인 때와 같은지(현재 계약 revision에 대한 승인이 있고 파일 해시가 같음)."""
     c = pk.get("contract") or {}
@@ -1565,6 +1596,8 @@ __all__ = [
     'ALL_STAGES',
     'active_package',
     'package_contract_valid',
+    'risk_tags',
+    'required_risk_tags',
     'CHANGE_STATE_REL',
     'preview_build',
     'CLEAN_CHECK_IGNORED_PREFIXES',

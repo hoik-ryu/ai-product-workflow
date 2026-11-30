@@ -264,6 +264,131 @@ def screens_for_preview_file(project: Path, rel: str, closures: dict) -> list[st
     return hits or None  # 어느 화면 closure에도 없으면 공통(전체 화면 영향)으로 취급 → None
 
 
+# ---------------------------------------------------------------- 변경 내용 기준 화면 영향(P2)
+_CODE_EXT = (".ts", ".tsx", ".js", ".jsx", ".mjs")
+
+
+def _css_rules(text: str, prefix: str = "") -> list[tuple[str, str]] | None:
+    """간단한 CSS 규칙 목록 [(선택자, 선언 본문)]. @media·@supports·@container 안 규칙은 펼칩니다.
+    @keyframes·@font-face·@import·@layer 등 화면을 특정할 수 없는 at-rule이 있으면 None(판정 불가)."""
+    t = re.sub(r"/\*.*?\*/", "", text, flags=re.S)
+    out: list[tuple[str, str]] = []
+    i, n = 0, len(t)
+    while i < n:
+        j = t.find("{", i)
+        if j < 0:
+            if t[i:].strip():
+                if re.match(r"\s*@import\b", t[i:]):
+                    return None
+            break
+        head = t[i:j].strip()
+        depth, k = 1, j + 1
+        while k < n and depth:
+            depth += {"{": 1, "}": -1}.get(t[k], 0)
+            k += 1
+        body = t[j + 1:k - 1]
+        semi = head.rfind(";")  # 앞선 @import 등 블록 없는 문장
+        if semi >= 0:
+            if re.search(r"@import\b|@charset|@layer\b", head[:semi]):
+                return None
+            head = head[semi + 1:].strip()
+        if head.startswith("@"):
+            if re.match(r"@(media|supports|container)\b", head):
+                inner = _css_rules(body, prefix + head + " ")
+                if inner is None:
+                    return None
+                out += inner
+            else:
+                return None
+        else:
+            out.append((prefix + re.sub(r"\s+", " ", head), re.sub(r"\s+", " ", body).strip()))
+        i = k
+    return out
+
+
+def css_changed_selectors(old: str, new: str) -> list[str] | None:
+    """바뀐 규칙의 선택자 목록. 사용자 정의 속성(--토큰) 선언이 바뀌거나 at-rule을 해석할 수 없으면 None(전역 영향 가능 → 보수적)."""
+    ro, rn = _css_rules(old), _css_rules(new)
+    if ro is None or rn is None:
+        return None
+
+    def group(rules):
+        g: dict[str, list[str]] = {}
+        for sel, body in rules:
+            g.setdefault(sel, []).append(body)
+        return {k: sorted(v) for k, v in g.items()}
+    go, gn = group(ro), group(rn)
+    changed = sorted(k for k in set(go) | set(gn) if go.get(k) != gn.get(k))
+    for k in changed:
+        if re.search(r"(?:^|;)\s*--[\w-]+\s*:", " ".join((go.get(k) or []) + (gn.get(k) or []))):
+            return None  # CSS 변수(토큰 성격) 정의 변경: 그 변수를 쓰는 곳을 특정하지 않고 전역으로 봄
+    return changed
+
+
+def _class_used(text: str, cls: str) -> bool:
+    if re.search(r"(?<![\w-])" + re.escape(cls) + r"(?![\w-])", text):
+        return True
+    parts = cls.split("-")
+    return any(("-".join(parts[:i]) + "-${") in text for i in range(1, len(parts)))  # `md-tone-${x}` 같은 동적 클래스(보수적)
+
+
+def css_screens(project: Path, rel: str, old: str, new: str, users: list[str], closures: dict) -> list[str] | None:
+    """여러 화면이 쓰는 CSS 파일 변경을 바뀐 선택자의 클래스 사용처로 좁힙니다. 판정할 수 없으면 None(호출자가 보수적으로 처리).
+    - 선택자 조각마다 클래스가 하나 이상 있어야 함(요소·:root·속성·ID만 있는 선택자는 전 화면 영향 가능 → None)
+    - 그 클래스(또는 동적 클래스 접두사)를 closure 코드 파일에 적은 화면만 영향. 아무 화면에서도 못 찾으면 None"""
+    sels = css_changed_selectors(old, new)
+    if sels is None:
+        return None
+    if not sels:
+        return []
+    classes: set[str] = set()
+    for sel in sels:
+        sel = re.sub(r"^@[^{]*?\)\s*", "", sel)  # 펼친 @media 접두사
+        for part in sel.split(","):
+            found = re.findall(r"\.(-?[A-Za-z_][\w-]*)", part)
+            if not found:
+                return None
+            classes |= set(found)
+    hit = []
+    for sid in users:
+        texts = "\n".join(read_text(project, f) or "" for f in sorted(closures.get(sid) or ()) if f.endswith(_CODE_EXT))
+        if any(_class_used(texts, c) for c in classes):
+            hit.append(sid)
+    return sorted(hit) or None
+
+
+def screens_for_preview_change(project: Path, rel: str, old: bytes | None, new: bytes | None, closures: dict) -> tuple[list[str] | None, str | None]:
+    """바뀐 내용으로 영향 화면을 좁힙니다(P2). 좁힐 근거가 없으면 파일 단위 판정(screens_for_preview_file)을 그대로 씁니다.
+    반환: (화면 목록 또는 None=알 수 없음/전체, 좁힌 근거)."""
+    base = screens_for_preview_file(project, rel, closures)
+    if old is None or new is None:
+        return base, None
+    ot, nt = old.decode("utf-8", "replace"), new.decode("utf-8", "replace")
+    if rel == PREVIEW_MANIFEST:
+        try:
+            om, nm = json.loads(ot), json.loads(nt)
+        except ValueError:
+            return base, None
+        if {k: v for k, v in om.items() if k != "screens"} != {k: v for k, v in nm.items() if k != "screens"}:
+            return base, None
+        osc, nsc = om.get("screens") or {}, nm.get("screens") or {}
+        return sorted(k for k in set(osc) | set(nsc) if osc.get(k) != nsc.get(k)), "manifest의 바뀐 화면 항목만"
+    if base is None and rel.endswith(_CODE_EXT):
+        # 어느 화면 closure에도 없는 코드(화면 등록표·라우터 등): 바뀐 줄이 모두 화면 ID를 적고 있으면 그 화면만
+        import difflib
+        lines = [l[1:] for l in difflib.unified_diff(ot.splitlines(), nt.splitlines(), lineterm="", n=0)
+                 if l[:1] in "+-" and not l.startswith(("+++", "---")) and l[1:].strip()]
+        ids = [set(x.split("-ST")[0] for x in re.findall(r"\bSCR-\d{3}(?:-ST\d+)?\b", ln)) for ln in lines]
+        if lines and all(ids) and all(len(s) == 1 for s in ids):
+            return sorted(set().union(*ids)), "바뀐 줄이 모두 해당 화면 항목만 적음"
+        return base, None
+    if rel.endswith(".css") and base and len(base) > 1 and not rel.endswith("tokens.css"):
+        hit = css_screens(project, rel, ot, nt, base, closures)
+        if hit is not None:
+            return hit, "바뀐 CSS 선택자의 클래스를 쓰는 화면만"
+    return base, None
+
+
 # ================================================================ 문서 차이 판정
 def _headings(t: str) -> list[str]:
     return [ln for ln in t.splitlines() if re.match(r"^#{1,6} ", ln)]
@@ -679,7 +804,9 @@ def diff_items(project: Path, st: dict, base_files: dict, base_reg: dict | None,
 def classify_preview_file(project, rel, old, cur_sha, ctx, closures, by_sha, reg_now, succ) -> dict:
     it = {"path": rel, "kind": "preview"}
     new = (project / rel).read_bytes() if (project / rel).is_file() else None
-    it["screens"] = screens_for_preview_file(project, rel, closures)
+    it["screens"], why = screens_for_preview_change(project, rel, old, new, closures)
+    if why:
+        it["screens_basis"] = why
     if rel.endswith("tokens.css"):
         if old is not None and new is not None and parse_css_vars(old.decode("utf-8", "replace")) == parse_css_vars(new.decode("utf-8", "replace")):
             return it | _r("A", "classified", "tokens.css 주석·공백만 바뀝니다.")
@@ -845,10 +972,18 @@ def route(t: str, sc: dict) -> dict:
                 "fallback": f"변경 패키지를 쓸 수 없을 때만(기능 미사용·v1 등): reopen --stage {st_} → 수정 → submit → 재승인(하위 단계 재승인 포함)",
                 "affected_screens": sc.get("screens")}
     if t == "D":
-        return {"type": "D", "owner": "/product-design", "steps": ["기존 경로: reopen --stage ux_spec(토큰·공통 컴포넌트·IA) 또는 v2 테마 규칙(테마 값만이면 프리뷰만)",
-                                                                   "영향 화면 전체 프리뷰 재검증·재승인"]}
-    return {"type": "E", "owner": "/product-start", "steps": ["/product-start에서 planning 재검토(T9: ps_state.py reopen --stage planning --confirm)",
-                                                              "재승인 후 /product-design impact → rebase --confirm"]}
+        return {"type": "D", "owner": "/product-design", "via": "/product-change", "path": "change_package",
+                "design_approval": "전역 계약 변경: 계약에 design.units 'tokens'(토큰·테마·전역 시각 정책)를 명시 → 영향 화면 전체·전체 배치 회귀(엄격한 영향 판정 유지)",
+                "steps": ["product_change.py status(꺼져 있으면 enable 계획 → 사용자 동의 문장 → enable --confirm --note)",
+                          "계약: design.units에 'tokens'와 바뀌는 CMP·VD, 위험(risky_ops)·검증 기준 명시 → open(영향: 모든 화면) → approve-contract(1차)",
+                          "product_design.py change open --package → 수정 → change verify(전체 화면 실측) → change submit",
+                          "product_change.py regression(전체 배치) → submit-final → approve-final(2차)"],
+                "fallback": "변경 패키지를 쓸 수 없을 때(기능 미사용·v1 등): reopen --stage ux_spec(토큰·공통 컴포넌트·IA) 또는 v2 테마 규칙 → 영향 화면 전체 프리뷰 재검증·재승인"}
+    return {"type": "E", "owner": "/product-start", "via": "/product-change", "path": "change_package",
+            "steps": ["product_change.py status(꺼져 있으면 enable) → plan --ids(바뀌는 요구사항 ID) → 계약(ids·정책·영향 범위) → open → approve-contract(1차)",
+                      "기획 문서 개정 → snapshot-planning → (디자인 영향 시) change open --package → (계획 변경 시) snapshot-plan → 구현·검증",
+                      "regression → submit-final → approve-final(2차, finalize가 기획·디자인·계획 승인 기록)"],
+            "fallback": "변경 패키지를 쓸 수 없을 때(기능 미사용·디자인 v1·진행 중 단계 등): /product-start에서 planning 재검토(T9: ps_state.py reopen --stage planning --confirm) → 재승인 후 /product-design impact → rebase --confirm"}
 
 
 def required(t: str, sc: dict, diff: dict) -> dict:
@@ -866,8 +1001,12 @@ def required(t: str, sc: dict, diff: dict) -> dict:
                 "verification": ["계약 범위 검사(contract_scope_exceeded)", "프리뷰 빌드·영향 화면 실측(change verify)",
                                  "영향 화면 배치 회귀(product_change.py regression)"]}
     if t == "D":
-        return {"approvals": ["변경된 계약이 있는 단계부터 재승인"], "verification": ["영향 화면 전체 프리뷰"]}
-    return {"approvals": ["영향받는 최초 상위 단계(planning)부터 재승인"], "verification": ["하위 문서·구현 재검증"]}
+        return {"approvals": ["변경 패키지: 변경 계약 1차 승인(tokens 명시) + 최종 통합 2차 승인",
+                              "(fallback) 변경 패키지를 쓸 수 없으면 변경된 계약이 있는 단계부터 재승인"],
+                "verification": ["영향 화면 전체 프리뷰 실측", "전체 배치 회귀(product_change.py regression)"]}
+    return {"approvals": ["변경 패키지: 변경 계약 1차 승인 + 최종 통합 2차 승인",
+                          "(fallback) 변경 패키지를 쓸 수 없으면 영향받는 최초 상위 단계(planning)부터 재승인"],
+            "verification": ["기획 ID 범위(snapshot-planning)", "하위 문서·구현 재검증(영향 배치 회귀)"]}
 
 
 # ================================================================ CR 저장소
@@ -893,6 +1032,10 @@ def active_crs(st: dict) -> dict:
 def scope_paths(project: Path, st: dict, cr: dict) -> set[str]:
     sc = cr.get("scope") or {}
     paths = set(sc.get("files") or [])
+    if cr.get("package") and cr.get("status") in ACTIVE:
+        # 변경 패키지 디자인 변경: 패키지 진행 중 새로 만든 프리뷰 파일(화면 분리 컴포넌트·CSS 등)도 이 변경의 범위입니다.
+        # 어떤 파일을 바꿀 수 있는지는 계약 화면 closure로 package_violations가 따로 판정합니다(새 파일을 범위 밖 = 프리뷰 승인 무효로 보지 않음, P4).
+        paths |= set(preview_files(project))
     reg = load_registry(project, st)
     for aid in set(sc.get("assets") or []) | set((sc.get("successors") or {}).values()):
         if isinstance(reg.get(aid), dict) and reg[aid].get("file"):
@@ -1367,7 +1510,10 @@ def _open_cmd(project: Path, st: dict, a) -> None:
         msg = {"A": "Type A는 디자인 변경 요청 없이 /product-build로 진행합니다(승인 산출물 불변).",
                "C": "Type C는 M1 변경 요청(change open)으로 실행하지 않습니다. /product-change 변경 패키지(디자인 범위 계약)로 진행하면 "
                     "Design Direction·Preview 단계 재승인과 디자인 재탐색 없이 사용자 승인 2회(계약·최종)로 반영됩니다. route.steps를 따르세요.",
-               "D": "Type D는 기존 reopen·재승인 경로를 씁니다.", "E": "Type E는 /product-start 재검토(T9)부터 진행합니다."}[selected]
+               "D": "Type D(전역 토큰·공통 계약)는 M1 변경 요청으로 실행하지 않습니다. 변경 패키지를 쓸 수 있으면 /product-change(계약에 tokens 명시, 전체 화면·배치 회귀)로, "
+                    "아니면 기존 reopen·재승인 경로(route.fallback)로 진행합니다.",
+               "E": "Type E(요구사항·흐름·권한 변경)는 M1 변경 요청으로 실행하지 않습니다. 변경 패키지를 쓸 수 있으면 /product-change(기획 ID 계약)로, "
+                    "아니면 /product-start 재검토(T9, route.fallback)부터 진행합니다."}[selected]
         block("change_type_not_executable", msg, type=selected, route=route(selected, res["scope"]))
     pre = (a.pre_confirm or "").strip()
     if res["pre_confirmation_required"] and not pre:
@@ -1443,6 +1589,37 @@ def _evaluate(project: Path, st: dict, cr: dict) -> dict:
             "escalated": RANK[res["type"]["minimum"]] > RANK[cr["type"]["selected"]]}
 
 
+def package_changed_ids(old: str, new: str) -> list[str]:
+    """(변경 패키지 범위 판정용) 실제로 바뀐 ID: 바뀐 헤딩 블록의 ID + 바뀐 줄에서 실제로 추가·삭제된 ID + 바뀐 표 행·목록 항목의 주인 ID(첫 칸).
+    같은 줄에 함께 적혀 있을 뿐 그대로인 다른 ID(예: 고친 행의 '관련' 칸에 있던 C-18·FLOW-005-S8)는 바뀐 단위로 세지 않습니다(P3).
+    줄을 짝지을 수 없는 추가·삭제·줄 수가 다른 교체는 기존처럼 그 줄의 모든 ID를 셉니다(보수적)."""
+    import difflib
+    from collections import Counter
+    from pd_impact import _owner_blocks
+    rx = re.compile(DESIGN_ID_RE + "|" + ID_RE)
+    ob, nb = _owner_blocks(old), _owner_blocks(new)
+    ids = {k for k in set(ob) | set(nb) if ob.get(k) != nb.get(k)}
+    ol, nl = old.splitlines(), new.splitlines()
+
+    def owner(line: str) -> str | None:
+        m = re.match(r"^\s*(?:\|\s*|[-*]\s+)(?:~~)?(?:\*\*)?(" + DESIGN_ID_RE + "|" + ID_RE + r")", line)
+        return m.group(1) if m else None
+    for tag, i1, i2, j1, j2 in difflib.SequenceMatcher(None, ol, nl, autojunk=False).get_opcodes():
+        if tag == "equal":
+            continue
+        if tag == "replace" and (i2 - i1) == (j2 - j1):
+            for a_, b_ in zip(ol[i1:i2], nl[j1:j2]):
+                ca, cb = Counter(rx.findall(a_)), Counter(rx.findall(b_))
+                ids |= {k for k in set(ca) | set(cb) if ca[k] != cb[k]}
+                for o in (owner(a_), owner(b_)):
+                    if o:
+                        ids.add(o)
+            continue
+        for ln in ol[i1:i2] + nl[j1:j2]:
+            ids |= set(rx.findall(ln))
+    return sorted(ids)
+
+
 def package_violations(project: Path, st: dict, cr: dict, res: dict) -> list[str]:
     """변경 패키지 디자인 변경이 승인된 계약(디자인 단위·화면, 엔진 영향 범위)을 넘는지. 넘으면 새 디자인 결정 → 추가 승인 필요."""
     from pd_core import active_package
@@ -1451,8 +1628,12 @@ def package_violations(project: Path, st: dict, cr: dict, res: dict) -> list[str
         return [f"변경 패키지 {cr.get('package')}가 진행 중이 아닙니다"]
     c = (pk.get("contract") or {}).get("scope") or {}
     imp = pk.get("impact") or {}
-    allowed = set(c.get("design", {}).get("units") or []) | set(c.get("design", {}).get("screens") or []) | set(imp.get("design_units") or []) \
-        | set(imp.get("screens") or []) | set(imp.get("seeds") or []) | set(imp.get("removed") or []) | set((c.get("ids") or {}).get("add") or [])
+    # 영향 범위는 계약을 승인한 시점의 것만 변경 권한(이후 넓어진 영향은 검토만). 계약 검토 범위(review)는 바꾸지 않기로 한 단위
+    appr = (pk.get("contract_approvals") or [{}])[-1]
+    imp_units = set(appr["impact_scope"]) if appr.get("impact_scope") is not None else (set(imp.get("design_units") or []) | set(imp.get("screens") or []))
+    review = {str(x).strip() for x in (c.get("review") or [])}
+    declared = set(c.get("design", {}).get("units") or []) | set(c.get("design", {}).get("screens") or [])
+    allowed = declared | (imp_units - review) | set(imp.get("seeds") or []) | set(imp.get("removed") or []) | set((c.get("ids") or {}).get("add") or [])
     allowed_screens = {x.split("-ST")[0] for x in allowed if x.startswith("SCR-")}
     out = []
     from pd_impact import changed_ids
@@ -1463,7 +1644,7 @@ def package_violations(project: Path, st: dict, cr: dict, res: dict) -> list[str
             ob = get_old(rel)
             nb = (project / rel).read_bytes() if (project / rel).is_file() else b""
             ot, nt = (strip_fences(ob.decode("utf-8", "replace")) if ob else ""), strip_fences(nb.decode("utf-8", "replace"))
-            ids = set(changed_ids(ot, nt))
+            ids = set(package_changed_ids(ot, nt))
             ovd, nvd = blocks_by_heading(ot, 3, "VD"), blocks_by_heading(nt, 3, "VD")  # changed_ids는 VD를 모름: 시각 결정 블록 추가·삭제·변경
             ids |= {k for k in set(ovd) | set(nvd) if ovd.get(k) != nvd.get(k)}
             bad = sorted(i for i in ids if i not in allowed and i.split("-ST")[0] not in allowed and not re.fullmatch(r"(?:FR|NFR|US)-\d{3}", i))
@@ -1478,6 +1659,13 @@ def package_violations(project: Path, st: dict, cr: dict, res: dict) -> list[str
                     bad = [i for i in bad if i in rest]
             if bad:
                 out.append(f"{rel}: 계약에 없는 디자인 단위 변경 {bad}")
+            if "tokens" not in allowed:  # ID가 없는 전역 계약(04 토큰 표·07 전역 시각 정책 값)은 tokens 계약에서만(엄격한 영향 판정 유지)
+                if rel == UISYS_FILE and parse_tokens(ot) != parse_tokens(nt):
+                    out.append(f"{rel}: 디자인 토큰 표(이름·값) 변경은 계약에 없습니다(design.units에 tokens 필요)")
+                if rel == DD_FILE:
+                    osec, nsec = re.search(r"## 4\..*?(?=\n## )", ot, re.S), re.search(r"## 4\..*?(?=\n## )", nt, re.S)
+                    if (osec and osec.group(0)) != (nsec and nsec.group(0)):
+                        out.append(f"{rel}: 전역 시각 정책 값(density·touch·safe_area) 변경은 계약에 없습니다(design.units에 tokens 필요)")
         elif rel.startswith("design-preview/"):
             if rel.endswith("tokens.css") and "tokens" not in allowed:
                 out.append(f"{rel}: 디자인 토큰 변경은 계약에 없습니다")
@@ -1587,6 +1775,12 @@ def _verify_cmd(project: Path, st: dict, a) -> None:
     from pd_core import preview_build
     from pd_theme import preview_check
     cr = _get_cr(st, a.id)
+    if cr["status"] == "awaiting_confirmation" and cr.get("package") and _package_status(project, cr["package"]) == "executing":
+        # 변경 패키지의 제출된 디자인 변경: 최종 통합 승인 전이면 파일이 바뀐 뒤 다시 검증·제출할 수 있습니다(제출본은 이력에 보관).
+        # 개별 승인이 없는 패키지 CR이라 제출은 최종 묶음의 입력일 뿐이며, 최종 묶음은 새 제출 digest로 다시 만듭니다.
+        cr.setdefault("submission_history", []).append({"at": now(), "submitted": cr.get("submitted"), "verification_digest": digest(cr.get("verification"))})
+        cr["status"] = "in_progress"
+        cr["history"].append({"at": now(), "event": "resubmission_started"})
     if cr["status"] not in ("open", "in_progress", "verified", "escalated"):
         block("invalid_transition", f"{cr['id']} 상태가 {cr['status']}입니다.")
     require_chain_ok(st)
@@ -1662,6 +1856,14 @@ def _require_fresh_verification(cr: dict, d: dict) -> None:
         block("not_verified", f"{cr['id']}의 검증(change verify) 통과 기록이 없습니다.")
     if ver.get("diff_digest") != d["digest"]:
         block("verification_stale", "검증 이후 파일이 바뀌었습니다. change verify를 다시 실행하세요.")
+
+
+def _package_status(project: Path, pid: str | None) -> str | None:
+    """/product-change 패키지 상태(읽기 전용)."""
+    try:
+        return ((json.loads((project / ".ai-workflow/change.json").read_text(encoding="utf-8")).get("packages") or {}).get(pid or "") or {}).get("status")
+    except (OSError, ValueError):
+        return None
 
 
 def _submit_cmd(project: Path, st: dict, a) -> None:

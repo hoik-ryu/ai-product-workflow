@@ -27,11 +27,11 @@ if str(PD_SCRIPTS) not in sys.path:
 from pd_core import (  # noqa: E402
     DD_FILE, IA_FILE, PLANNING_FILES, SCREENS_FILE, TRACE_FILE, UISYS_FILE, UXP_FILE, WORKFLOW_STATE_REL,
     blocks_by_heading, field_line, planning_ids, preflight, read_gate, read_text, screen_info,
-    strip_comments, strip_fences, table_rows, active_package, package_contract_valid,
+    strip_comments, strip_fences, table_rows, active_package, package_contract_valid, risk_tags, required_risk_tags,
 )
 
 PD_IMPORTS = ("blocks_by_heading", "field_line", "planning_ids", "preflight", "read_gate", "read_text", "screen_info",
-              "strip_comments", "strip_fences", "table_rows", "active_package", "package_contract_valid")
+              "strip_comments", "strip_fences", "table_rows", "active_package", "package_contract_valid", "risk_tags", "required_risk_tags")
 
 SCHEMA_VERSION = 1
 PLAN_FORMAT = 1
@@ -322,9 +322,10 @@ def design_info(project: Path) -> dict:
 def design_pending_hits(dinfo: dict, plan_batch: dict | None, requires_design: bool, package: dict | None = None) -> list[dict]:
     """진행 중 디자인 변경 요청 중 이 배치의 화면에 영향을 주는 것. 화면 배치가 아니면 영향 없음.
     변경 요청 범위(화면)를 알 수 없거나 배치 화면 목록이 없으면 보수적으로 영향 있음.
-    같은 변경 패키지의 디자인 변경은 그 패키지 범위 배치에서는 차단하지 않습니다(패키지 제안 기준으로 구현·검증)."""
-    pend = [p for p in (dinfo.get("pending") or []) if not (package and p.get("package") == package["id"]
-                                                         and (plan_batch or {}).get("id") in package["batches"])]
+    같은 변경 패키지의 디자인 변경은 차단하지 않습니다(패키지 제안 기준으로 구현·검증). 계약 밖 배치는 재작업(batch-start)이
+    package_active로 따로 막히므로, 여기서 풀리는 것은 패키지 기준 회귀 검증(증거 수집)뿐입니다. 공용 파일 변경으로 영향 화면이
+    넓게 잡혀도 회귀 대상을 계약에 넣기 위한 재승인이 필요하지 않습니다(P1). 검증은 패키지 표식이 붙고, 패키지가 취소되면 stale."""
+    pend = [p for p in (dinfo.get("pending") or []) if not (package and p.get("package") == package["id"])]
     if not pend or not requires_design:
         return []
     screens = set((plan_batch or {}).get("screens") or [])
@@ -377,7 +378,7 @@ def package_scope(project: Path) -> dict | None:
             "plan_proposal": (pk.get("build") or {}).get("plan_proposal"), "tests": c.get("tests") or {},
             "risky_ops": list(c.get("risky_ops") or []), "planning_proposal": (pk.get("planning") or {}).get("proposal"),
             "approval_digest": (pk.get("contract_approvals") or [{}])[-1].get("digest"), "final": pk.get("final"),
-            "base_dirty": (pk.get("base") or {}).get("dirty") or {}}
+            "base_dirty": (pk.get("base") or {}).get("dirty") or {}, "opened_at": pk.get("opened_at")}
 
 
 def package_status(project: Path, pid: str | None) -> str | None:

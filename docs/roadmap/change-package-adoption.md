@@ -55,3 +55,19 @@ python3 $PC gate --project .                        # 진행 중에는 종료 2(
 - 패키지 취소: `abandon --id --reason [--restore]`. 기존 승인 기록은 바뀐 적이 없습니다.
 - 기능 끄기: 진행 중 패키지가 없을 때 `.ai-workflow/change.json`을 사용자가 직접 보관·삭제합니다(엔진은 지우지 않음). 디자인 변경 요청 기능은 `product_design.py change disable` 절차를 따릅니다.
 - `git reset --hard`·`git clean`·조건 없는 `git restore`는 쓰지 않습니다.
+
+## 5. 실사용 안정화(CP-002 이후, 2026-11-30)
+
+실제 CP-002(청백전 정책 5건 + SCR-112 대시보드형)는 사용자 개입 7회(계약 승인 4·배치 시작 확인 1·최종 1·계획 재승인 1), 계약 revision 7이었습니다. 원인(엔진 판정)과 개선:
+
+| 원인 | 개선 |
+|---|---|
+| 05 문서의 `## US` 그룹 제목 아래 AC 변경을 US 변경으로 셈 → snapshot-planning 범위 초과(r4) | 헤딩 블록은 자기 본문만 비교(하위 ID 헤딩 제외), 여러 문서의 같은 ID는 모두 비교 |
+| 간접 영향 단위를 모두 계약 `design.units`에 넣어야 함(r2·r3) | 계약 `review`(검토 범위)로 인지, 영향 배치는 공백이 아니라 엔진 회귀 범위 |
+| 화면 등록표·manifest·공용 CSS 변경 = 전체 화면 → 계약 밖 회귀 배치 `design_change_pending`(r5) | 변경 내용 기준 영향 화면 축소, 같은 패키지 디자인 변경은 회귀 검증을 막지 않음, 재검증 배치는 최종 묶음 `regression_engine`(기존 승인 승계만) |
+| 위험 사유 문자열 그대로 비교(r6·r7) | 정규화 위험 태그 비교, 승인 전 `risk_warnings`, 표기 정리는 기술적 개정 승계 |
+| 같은 패키지 배치가 만든 미커밋 파일에 확인 요구 | 제출 해시와 같으면 패키지 작업으로 인정 |
+| 제출 뒤 프리뷰 파일 이동 → finalize `changed_since_submit` | `submit-final`에서 미리 감지, 패키지 CR 재검증·재제출, 새 프리뷰 파일은 패키지 범위 |
+| 계획 불변 패키지 finalize 뒤 계획 outdated(계획 재승인) | `package-finalize`가 계획 입력 기준 승계(설명되지 않는 변화·계획 검증 실패는 멈춤) |
+
+재현(`tests/product_change_cp002_replay_check.py`, 복제본·원본 읽기 전용, 개선 전 엔진 = 커밋 fc5b70f): 개선 전 엔진은 실제와 같은 지점(스냅샷 공백 디자인 단위 21·B5·US 2개, 회귀 차단 B0·B7·B12·B13·B14·B18, 위험 차단 B11·B17·B19, finalize 뒤 `planning_revision 15 → 16` outdated)에서 멈춰 사용자 승인 6회. 개선 후 엔진은 같은 입력으로 승인 2회(1차 계약·최종 통합), 승인 후 계약 범위 확대 0회. 배치 구현·검증 실행, 프리뷰 빌드·화면 실측, 배치 시작 미커밋 확인은 복제본에서 재현하지 않았습니다(픽스처 `tests/product_change_stabilization_test.py`로 검증).

@@ -64,6 +64,8 @@ tests/product_design_change_generality_test.py Type B 범용성·영향 화면 �
 tests/product_build_change_test.py /product-build ↔ 변경 요청 연동(패치 후 계획 유지·영향 배치 재검증·진행 중 CR 차단) 테스트
 tests/product_change_test.py /product-change 변경 패키지(P1–P5: 간접 영향·계약 승인·범위 승계·finalize 중단·재개·게이트·미커밋 보호·테스트 약화 차단) 테스트(pnpm·Chrome 필요)
 tests/product_change_rehearsal_test.py AC-164형 사례의 기존 경로 대 변경 패키지 경로 실측 비교(사용자 개입·단계 승인·바뀐 산출물·revision만 바뀐 문서)
+tests/product_change_stabilization_test.py 변경 패키지 실사용 안정화(범위 구분·공용 CSS/컴포넌트 영향·기술적 개정 승계·미커밋·이동·계획 기준 승계·차단 시나리오, 승인 2회) 테스트(pnpm·Chrome 필요)
+tests/product_change_cp002_replay_check.py 실제 CP-002 이력을 복제본에서 개선 전·후 엔진으로 재현·비교(원본은 읽기만, run_all 제외)
 tests/build-scenarios.md   /product-build 테스트 시나리오와 실행 기록
 tests/product_build_test.py /product-build 스크립트 테스트(자체 완결형, 가상 제품 2종)
 tests/product_build_smapsh_check.py 실제 프로젝트 복제본 적용 확인(원본 경로는 거부)
@@ -271,7 +273,13 @@ docs/build/00-implementation-plan.md 계획 문서(스크립트 생성, 승인 �
 **언제 쓰는가**
 - 기획 변경(AC 폐기·수정·추가, 정책 변경)과 그에 따른 디자인·구현 변경.
 - 디자인만 바뀌는 범위 한정 변경(Type C: 버튼 위치·크기·스타일, 기능 유지 레이아웃, VD 변경 등). `product_design.py change plan`이 C로 판정하면 이 경로를 안내합니다. Design Direction·Preview 단계 재승인과 디자인 재탐색을 요구하지 않습니다.
-- Type B(경미한 패치)는 `/product-design`의 변경 요청(CR, 확인 1회), D·E는 기존 재검토 경로가 그대로 기본입니다.
+- 유형별 경로: A(구현 수정) → `/product-build` 회귀, B(경미한 패치) → `/product-design` 변경 요청(CR, 확인 1회), C → 변경 패키지, D(전역 토큰·공통 계약) → 변경 패키지(계약에 `tokens` 명시, 전체 화면·전체 배치 회귀), E(요구사항·흐름·권한) → 변경 패키지. D·E는 변경 패키지를 쓸 수 없을 때만(기능 미사용·디자인 v1 등) 기존 재검토 경로(`route.fallback`)를 씁니다.
+
+**계약 승인 후 사용자에게 다시 묻지 않는 것**(엔진이 결정적 규칙으로 판정)
+- 영향 분석이 찾은 배치의 회귀 검증(계약 밖 배치 포함, 공용 파일 변경으로 넓어진 회귀), 바꾸지 않을 영향 단위(계약 `review`), 승인 후 넓어진 영향(검토만, 변경 권한 아님).
+- 기술적 계약 개정: 회귀·검증·유지 항목 추가, 같은 의미의 ID 표기 정리, 같은 위험 태그의 다른 표기, 범위 축소. 엔진이 이전 승인을 승계합니다(`technical_carry`).
+- 같은 패키지가 만든 미커밋 파일, 패키지 진행 중 새로 만든 프리뷰 파일, 계획 파일이 바뀌지 않은 패키지의 계획 입력 기준 승계.
+- 다시 승인받는 것: 새 요구사항·정책 의미 변경·새 권한/데이터 접근·계약 밖 화면/디자인 의도·위험 증가·검증 완화·회귀 축소·테스트 삭제.
 
 자세한 규칙: `skills/product-change/reference/change-package.md`, 기존 프로젝트 적용: `docs/roadmap/change-package-adoption.md`.
 

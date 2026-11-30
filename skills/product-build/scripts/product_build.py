@@ -26,7 +26,7 @@ from pb_core import (  # noqa: E402
     STATE_REL, Blocked, add_history, baseline_changes, block, design_info, emit, engine_ref, git_lines, input_baseline,
     is_protected, load_profile, load_state, new_state, now, planning_gate, preflight, require_planning, require_state,
     save_state, sha_file, write_owned, design_pending_hits, amendment_stale_reason, design_chain_raw,
-    package_scope, package_status, plan_files_ok,
+    package_scope, package_status, plan_files_ok, risk_tags, required_risk_tags,
 )
 from pb_inputs import compute_scope, load_model  # noqa: E402
 from pb_plan import draft, render_md, suggest_groups, validate, waiver_valid  # noqa: E402
@@ -593,6 +593,25 @@ def package_authorized_paths(project: Path) -> set[str]:
     return ok
 
 
+def package_owned_dirty(project: Path, st: dict, pkg: dict, dirty: dict) -> set[str]:
+    """(변경 패키지) 지금 미커밋인 파일 중 이 패키지가 만든 것으로 증명되는 파일(읽기 전용 판정):
+    이 패키지 진행 중 시작한 다른 배치 실행이 제출(batch-submit)한 내용과 지금 해시가 같은 파일, 또는 패키지 제안·제출된 디자인 변경과 같은 파일.
+    해시가 다르면(제출 이후 누가 또 바꿈) 포함하지 않아 기존처럼 사용자 확인을 요구합니다."""
+    if not pkg or pkg.get("status") != "executing":
+        return set()
+    out = set(package_authorized_paths(project)) & set(dirty)
+    for bid, x in (st.get("batches") or {}).items():
+        if bid not in pkg["batches"]:
+            continue
+        run = x.get("run") or {}
+        if not (pkg.get("opened_at") and str(run.get("started_at") or "") >= pkg["opened_at"]):
+            continue  # 이 패키지가 열린 뒤 시작한 실행만
+        for rel, h in ((run.get("submitted") or {}).get("files") or {}).items():
+            if rel in dirty and dirty[rel] == h:
+                out.add(rel)
+    return out
+
+
 def ensure_package_batch(project: Path, st: dict, bid: str) -> bool:
     """(변경 패키지) 승인된 패키지의 계획 제안(snapshot-plan 해시와 같은 계획 파일)에 새로 생긴 재작업 배치를 상태에 등록합니다.
     새 배치는 원래 계획 승인 때만 상태에 생기는데, 패키지에서는 계획 승인이 최종 통합 승인 뒤 finalize에서 일어나므로
@@ -776,13 +795,18 @@ def cmd_batch_start(a) -> None:
     pkg = package_scope(project)
     risk_by_contract = None
     if b.get("approval") == "user" and pkg and a.batch in pkg["batches"]:
+        # 위험은 자유 문자열이 아니라 정규화된 위험 태그로 비교합니다(P3). 계획·프로필 지정 같은 '승인 방식' 사유는 위험이 아니며,
+        # 사용자가 승인한 계약이 이 배치를 재작업 대상으로 적은 것이 시작 확인을 대신합니다(최종 승인은 패키지 최종 통합 승인).
         need = list(b.get("approval_reasons") or [])
-        allowed = {str(x).split(":", 1)[-1] for x in pkg["risky_ops"]}
-        outside = [r for r in need if str(r).split(":", 1)[-1] not in allowed]
+        req = required_risk_tags(need)
+        allowed = risk_tags(pkg["risky_ops"])
+        outside = sorted(req - allowed)
         if outside:
-            block("risk_outside_contract", f"{a.batch}의 위험 사유가 변경 패키지 {pkg['id']} 계약의 허용 위험 작업에 없습니다. 계약 개정·승인이 필요합니다.",
-                  reasons=outside, allowed=sorted(allowed))
-        risk_by_contract = {"kind": "risk", "by": "package_contract", "package": pkg["id"], "reasons": need, "at": now()}
+            block("risk_outside_contract", f"{a.batch}의 위험 태그({', '.join(outside)})가 변경 패키지 {pkg['id']} 계약의 허용 위험 작업에 없습니다. 계약 개정·승인이 필요합니다.",
+                  reasons=need, missing_tags=outside, allowed_tags=sorted(allowed))
+        risk_by_contract = {"kind": "risk", "by": "package_contract", "package": pkg["id"], "reasons": need, "risk_tags": sorted(req),
+                            "covered_by": {"risk_tags": sorted(req), "other_reasons": [r for r in need if not str(r).strip().lower().startswith("risk:")],
+                                           "basis": "승인된 변경 계약(재작업 배치·허용 위험 태그)"}, "at": now()}
     elif b.get("approval") == "user" and not (a.confirm_risk and (a.note or "").strip()):
         block("risk_confirmation_required", f"{a.batch}는 사용자 확인이 필요한 배치입니다. 시작 전에 범위와 위험을 설명하고 명시적 확인을 받으세요.",
               reasons=b.get("approval_reasons"), hint="확인을 받으면 batch-start --confirm-risk --note '<사용자 확인 문장>'")
@@ -801,16 +825,23 @@ def cmd_batch_start(a) -> None:
         run["confirmations"].append({"kind": "risk", "note": a.note.strip(), "at": now(), "reasons": b.get("approval_reasons")})
     overlap = sorted(x for x in run["base"]["dirty"] if in_patterns(x, allow) or in_patterns(x, shared))
     pre_dirty = (pkg or {}).get("base_dirty") or {}
-    if overlap and pkg and a.batch in pkg["batches"] and all(x in pre_dirty and run["base"]["dirty"].get(x) == pre_dirty[x] for x in overlap):
-        # 변경 패키지 시작 때 기록한 미커밋 작업과 같은 파일·같은 내용: 패키지가 사용자 작업을 구분해 보관하고 있으므로 별도 확인 없이 기준으로 받아들임
-        run["base"]["dirty_in_scope_accepted"] = overlap
-        run["confirmations"].append({"kind": "dirty_in_scope", "by": "package_contract", "package": pkg["id"], "paths": overlap, "at": now()})
-        overlap = []
+    if overlap and pkg and a.batch in pkg["batches"]:
+        # 변경 패키지가 구분할 수 있는 미커밋 파일은 별도 확인 없이 기준으로 받아들임(P4):
+        # (1) 패키지 시작 때 기록·보관한 사용자 작업과 같은 파일·같은 내용
+        # (2) 패키지 시작 이후 이 패키지의 재작업 배치·디자인·기획 단계가 계약 범위 안에서 바꾼 파일(다른 재작업 배치가 바꾼 공용 파일 등)
+        #     — 패키지 시작 이후 바뀌었고 계약 범위(scope_violations 기준) 안이며 지금 내용이 기록된 배치 제출 내용 또는 패키지 제안과 같을 때
+        mine = package_owned_dirty(project, st, pkg, run["base"]["dirty"])
+        acc = [x for x in overlap if (x in pre_dirty and run["base"]["dirty"].get(x) == pre_dirty[x]) or x in mine]
+        if acc:
+            run["base"]["dirty_in_scope_accepted"] = acc
+            run["confirmations"].append({"kind": "dirty_in_scope", "by": "package_contract", "package": pkg["id"], "paths": acc,
+                                         "package_made": sorted(x for x in acc if x in mine), "at": now()})
+            overlap = [x for x in overlap if x not in acc]
     if overlap:
         if not (a.allow_dirty_in_scope and (a.note or "").strip()):
             block("uncommitted_in_scope", f"배치 수정 범위 안에 커밋되지 않은 파일이 {len(overlap)}개 있습니다. 이 파일들을 고치면 사용자·다른 세션의 작업과 구분할 수 없습니다.",
                   paths=overlap[:50], hint="먼저 커밋하는 것을 권장합니다. 사용자가 이 파일들을 배치 작업 대상으로 확인하면 batch-start --allow-dirty-in-scope --note '<사용자 확인 문장>'")
-        run["base"]["dirty_in_scope_accepted"] = overlap
+        run["base"]["dirty_in_scope_accepted"] = sorted(set(run["base"].get("dirty_in_scope_accepted") or []) | set(overlap))
         run["confirmations"].append({"kind": "dirty_in_scope", "note": a.note.strip(), "at": now(), "count": len(overlap)})
     lock = acquire_lock(project, a.batch, a.owner or "")
     try:
@@ -1320,6 +1351,10 @@ def cmd_package_finalize(a) -> None:
             if pr.returncode != 0:
                 block("package_finalize_failed", "approve plan 단계에서 멈췄습니다.", detail=pr.stdout[-800:])
         st = require_state(project)
+    plan_carry = None
+    if not prop:
+        plan_carry = carry_plan_baseline(project, st, a.package, note, bundle)
+        st = require_state(project)
     prof = profile_or_block(project)
     pbs = _plan_batches(project)
     recorded, carried, skipped = [], [], []
@@ -1353,6 +1388,10 @@ def cmd_package_finalize(a) -> None:
                 block("package_batch_changed", f"{bid}의 UI 검증 증거가 최종 승인 묶음과 다릅니다.")
             ui_rec = {"review_id": rv["review_id"], "by": "user(변경 패키지 최종 통합 승인)", "evidence_digest": (v.get("ui") or {}).get("evidence_digest")}
         prev = next((x for x in reversed(b.get("approvals") or []) if x.get("valid")), None)
+        if want.get("scope") == "regression_engine" and not prev:
+            # 계약 밖 회귀 배치(엔진 영향·공용 파일 재검증)는 기존 승인을 승계만 합니다. 패키지 전 승인 기록이 없던 배치의 첫 승인을 대신하지 않음
+            skipped.append({"batch": bid, "blockers": ["패키지 전 승인 기록 없음 — 회귀 검증만 기록(별도 배치 승인 경로)"]})
+            continue
         rec = {"at": now(), "statement": note, "run_id": v["run_id"], "scope_tree": v.get("scope_tree"), "targets": v.get("targets"), "valid": True,
                "package": a.package, "kind": "package_final", **({"ui": ui_rec} if ui_rec else {})}
         if prev:
@@ -1368,7 +1407,58 @@ def cmd_package_finalize(a) -> None:
         add_history(st, "batch", "package_approval_skipped", None, f"{a.package}: 기존 승인 차단 항목으로 승인하지 않은 회귀 배치 {', '.join(x['batch'] for x in skipped)}")
         save_state(project, st)
     emit({"ok": True, "status": "finalized", "package": a.package, "plan_steps": steps, "approved": recorded, "approval_carried": carried,
-          "approval_skipped": skipped})
+          "approval_skipped": skipped, "plan_baseline": plan_carry})
+
+
+def carry_plan_baseline(project: Path, st: dict, pid: str, note: str, bundle: dict) -> dict | None:
+    """(P5) 변경 패키지가 구현 계획 파일을 바꾸지 않았을 때: 계획 승인의 입력 기준(기획 revision·해시, 디자인 패치)을 패키지가 공식화한
+    새 기준으로 승계합니다. 실행 중에는 패키지 표식이 기획 차이를 설명하지만 패키지가 approved가 되면 표식이 사라져 계획이 outdated가 되던 문제.
+    조건(하나라도 어긋나면 승계하지 않고 멈춤 — 실제 계획 무효는 숨기지 않음):
+    - 계획 파일이 승인본과 같음(계획 내용 불변)
+    - 입력 변화가 모두 이 패키지로 설명됨: 기획 = 최종 승인 묶음의 기획 제안, 디자인 = 승인 패치 체인(baseline_changes의 패치 설명)
+    - 새 기준에서 계획 검증(run_validate) 통과(폐기된 AC를 계획이 계속 참조하면 실패 → 계약에 계획 변경이 필요했음)
+    다시 실행해도 같은 결과(이미 이 패키지로 승계했으면 건너뜀)."""
+    p = st["plan"]
+    appr = p.get("approved") or {}
+    if p["status"] not in ("approved", "outdated") or not appr:
+        return None
+    if appr.get("baseline_carried_by") == pid:
+        return {"status": "already_carried"}
+    gate = require_planning(project)
+    dinfo = design_info(project)
+    base = input_baseline(project, gate, dinfo)
+    base["planning"].pop("package", None)  # finalize 이후 기준(패키지 표식 없음)으로 판정
+    changes = baseline_changes(appr["inputs"], base)
+    if not changes:
+        return None
+    pl = (bundle or {}).get("planning") or {}
+    expected = json.loads(json.dumps(appr["inputs"]))
+    if pl.get("hashes") and all(gate.get("planning_hashes", {}).get(f) == h for f, h in pl["hashes"].items()):
+        ep = expected.setdefault("planning", {})
+        ep["planning_revision"] = base["planning"].get("planning_revision")
+        ep["hashes"] = dict(ep.get("hashes") or {}, **pl["hashes"])
+    rest = baseline_changes(expected, base)
+    if rest:
+        block("plan_baseline_not_explained", f"{pid} 이후 계획 입력 변화 중 패키지로 설명되지 않는 것이 있어 계획 기준을 승계하지 않았습니다(계획은 그대로 outdated 판정 대상).",
+              changed=rest)
+    cur = plan_hashes(project)
+    if any(cur.get(k) != v for k, v in (appr.get("hashes") or {}).items()):
+        block("plan_changed_since_approval", "계획 파일이 승인본과 달라 기준만 승계할 수 없습니다(계획 변경은 계약에 계획 제안(snapshot-plan)이 있어야 함).")
+    prof = profile_or_block(project)
+    v = run_validate(project, st, read_plan(project), prof, dinfo)
+    v.pop("_model", None)
+    if not v["ok"]:
+        block("plan_invalid_after_package", f"{pid}가 바꾼 기획·디자인 기준에서 계획 검증이 실패했습니다. 계획 변경이 필요한 패키지였습니다(계약 개정).", errors=v.get("errors"))
+    p["last_approved"] = appr
+    p["approved"] = dict(appr, inputs=base, at=now(), statement=note, kind="package_baseline_carry", baseline_carried_by=pid,
+                         carried_from={"revision": appr.get("revision"), "at": appr.get("at"), "statement": str(appr.get("statement") or "")[:200]})
+    p["status"] = "approved"
+    p["validity"] = {"status": "valid"}
+    add_history(st, "plan", "baseline_carried", p["revision"],
+                f"{pid}: 계획 내용 불변 — 입력 기준 승계(planning r{(appr['inputs'].get('planning') or {}).get('planning_revision')} → r{base['planning'].get('planning_revision')}; "
+                + "; ".join(changes)[:300] + ")")
+    save_state(project, st)
+    return {"status": "carried", "revision": p["revision"], "explained": changes}
 
 
 def effective_targets(b: dict) -> dict:

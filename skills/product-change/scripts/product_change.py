@@ -47,7 +47,7 @@ sys.dont_write_bytecode = True
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import pc_graph as G  # noqa: E402
-from pd_core import PLANNING_FILES, DISCOVERY_FILE, sha256_bytes, sha256_file, workflow_of  # noqa: E402
+from pd_core import PLANNING_FILES, DISCOVERY_FILE, required_risk_tags, risk_tags, sha256_bytes, sha256_file, workflow_of  # noqa: E402
 
 ENGINE_SKILLS = HERE.parent.parent
 PS = ENGINE_SKILLS / "product-start/scripts/ps_state.py"
@@ -220,13 +220,14 @@ def plan_approved(project: Path) -> dict:
 
 
 def worktree_snapshot(project: Path) -> dict:
-    """작업 트리의 미커밋 파일(수정·추가·삭제)과 해시. 패키지 시작 전 사용자 작업을 구분하는 기준."""
+    """작업 트리의 미커밋 파일(수정·추가·삭제)과 해시. 패키지 시작 전 사용자 작업을 구분하는 기준.
+    이름 변경(스테이징된 `old -> new`)은 두 경로를 모두 기록합니다(옛 경로는 없음=None) — 이동을 새 파일 하나로만 보지 않음."""
     out = {}
     for line in git(project, "status", "--porcelain", "--untracked-files=all").splitlines():
-        rel = line[3:].split(" -> ")[-1].strip('"')
-        if rel.startswith((".ai-workflow/", ".claude/")):
-            continue
-        out[rel] = sha256_file(project / rel) if (project / rel).is_file() else None
+        for rel in [x.strip('"') for x in line[3:].split(" -> ")]:
+            if rel.startswith((".ai-workflow/", ".claude/")):
+                continue
+            out[rel] = sha256_file(project / rel) if (project / rel).is_file() else None
     return out
 
 
@@ -240,7 +241,8 @@ def open_sha(project: Path, pk: dict, rel: str) -> str | None:
 
 
 def changed_since_open(project: Path, pk: dict) -> dict[str, tuple]:
-    rels = set(pk["base"]["dirty"]) | set(git(project, "diff", "--name-only", pk["base"]["commit"]).split()) | set(worktree_snapshot(project))
+    # --no-renames: 이름 변경을 '옛 경로 삭제 + 새 경로 추가'로 모두 봅니다(옛 경로가 계약 밖이면 범위 검사에 잡혀야 함)
+    rels = set(pk["base"]["dirty"]) | set(git(project, "diff", "--name-only", "--no-renames", pk["base"]["commit"]).splitlines()) | set(worktree_snapshot(project))
     out = {}
     for rel in sorted(rels):
         if rel.startswith((".ai-workflow/", ".claude/")):
@@ -286,24 +288,144 @@ def render_contract(pid: str, c: dict, rev: int, imp: dict, gaps: dict) -> str:
              f"- API: {json.dumps(c['db_api'].get('api') or {}, ensure_ascii=False)}", "",
              "## 테스트", *[f"- 삭제: {t.get('ac')} {', '.join(t.get('paths') or [])} {', '.join(t.get('cases') or [])}" for t in c["tests"].get("remove") or []],
              *[f"- 수정: {t}" for t in c["tests"].get("modify") or []], *[f"- 추가: {t}" for t in c["tests"].get("add") or []], "",
-             "## 위험 작업 허용", *[f"- {x}" for x in c["risky_ops"] or ["없음"]], "", "## 검증 기준", *[f"- {x}" for x in c["verification"] or ["(엔진 기본 검증)"]]]
+             "## 위험 작업 허용", *[f"- {x}" for x in c["risky_ops"] or ["없음"]],
+             *([f"- (정규화 위험 태그: {', '.join(sorted(risk_tags(c['risky_ops'])))})"] if risk_tags(c["risky_ops"]) else []),
+             "", "## 검증 기준", *[f"- {x}" for x in c["verification"] or ["(엔진 기본 검증)"]]]
+    rw = risk_gaps(project_for_render[0], c) if project_for_render else []
+    if rw:
+        lines += ["", "## ⚠ 재작업 배치의 계획상 위험 태그가 계약에 없음(이대로면 그 배치 시작이 막힘)", *[f"- {x}" for x in rw]]
+    rv = review_scope(c)
+    if rv:
+        lines += ["", "## 검토 범위(영향 분석 대상 — 바꾸지 않음)", f"- {', '.join(sorted(rv))}",
+                  "- 이 단위·파일은 계약이 바꾸지 않기로 한 영향 대상입니다. 바뀌면 계약 밖 변경으로 멈춥니다. 최종 묶음에 '바꾸지 않음'으로 표시됩니다."]
+    reg = engine_regression(c, imp)
+    if reg:
+        lines += ["", "## 회귀 검증 범위(엔진: 영향 배치 — 계약 직접 변경 대상 아님)", f"- {', '.join(reg)}",
+                  "- 영향 분석이 찾은 배치는 재작업 없이 회귀 검증만 합니다(계약 재승인 사유 아님). 구현되지 않은 배치는 검증할 코드가 없어 건너뜁니다."]
     if any(gaps.values()):
         lines += ["", "## ⚠ 계약이 덮지 못한 영향(승인 불가)", *[f"- {k}: {', '.join(v)}" for k, v in gaps.items() if v]]
     return "\n".join(lines) + "\n"
 
 
-def coverage(c: dict, imp: dict, pdiff: dict | None) -> dict:
+project_for_render: list = []  # render_contract가 위험 경고를 계산할 프로젝트(명령 진입 시 설정)
+
+
+def review_scope(c: dict) -> set[str]:
+    """계약의 검토 범위(review): 영향 분석이 찾았지만 이 계약이 바꾸지 않기로 한 디자인 단위·화면·파일·배치(선택 항목).
+    실제 변경 범위(design.units·files·build.rework)·회귀 검증 범위(build.regression + 엔진 영향 배치)와 구분합니다(P1)."""
+    return {str(x).strip() for x in (c.get("review") or []) if str(x).strip()}
+
+
+def engine_regression(c: dict, imp: dict) -> list[str]:
+    """영향 분석이 찾은 배치 중 계약이 재작업·회귀로 적지 않은 것 → 자동 회귀 검증 범위(계약 공백·재승인 사유가 아님)."""
+    b = c.get("build") or {}
+    return sorted(set(imp.get("batches") or []) - set(b.get("rework") or []) - set(b.get("regression") or []))
+
+
+def plan_batch_reasons(project: Path) -> dict[str, list]:
+    """구현 상태의 배치별 사용자 승인 사유(읽기 전용)."""
+    return {k: list(x.get("approval_reasons") or []) for k, x in ((build_state(project).get("batches")) or {}).items() if x.get("approval") == "user"}
+
+
+def risk_gaps(project: Path | None, c: dict) -> list[str]:
+    """재작업 배치가 계획에서 받은 위험 태그(risk:…) 중 계약 risky_ops(정규화 태그)가 허용하지 않은 것. 계약 승인 전에 드러냅니다(P3)."""
+    if project is None:
+        return []
+    allowed = risk_tags(c.get("risky_ops") or [])
+    reasons = plan_batch_reasons(project)
+    out = []
+    for bid in sorted(set((c.get("build") or {}).get("rework") or [])):
+        miss = sorted(required_risk_tags(reasons.get(bid)) - allowed)
+        out += [f"{bid}:{t}" for t in miss]
+    return out
+
+
+def coverage(c: dict, imp: dict, pdiff: dict | None, project: Path | None = None) -> dict:
+    """계약이 덮지 못한 영향(gaps). 실제 변경 범위·검토 범위·회귀 검증 범위를 구분합니다(P1).
+    - design_units·code_files: 바꿀 범위(design.units/screens·files)나 검토 범위(review) 중 하나로 다뤄야 함(영향을 계약이 인지했는지).
+    - batches: 공백이 아님. 계약이 적지 않은 영향 배치는 엔진 회귀 검증 범위가 됩니다(재검증만 필요한 배치를 직접 변경 범위·재승인 사유로 삼지 않음).
+    - planning_ids: 실제 기획 차이가 계약 ID를 넘으면 요구사항 변경 → 공백(계약 개정·사용자 승인).
+    재작업 배치의 위험 태그 누락은 공백이 아니라 승인 전 경고(risk_warnings)입니다. 허용하지 않은 위험 배치는 batch-start가 막습니다."""
     ids = c["ids"]
     declared = set(ids.get("add") or []) | set(ids.get("modify") or []) | set(ids.get("remove") or [])
     d_units = set(c["design"].get("units") or []) | set(c["design"].get("screens") or [])
-    gaps = {"design_units": sorted(u for u in set(imp["design_units"]) | set(imp["screens"]) if u not in d_units and G.norm(u) not in d_units),
-            "batches": sorted(set(imp["batches"]) - set(c["build"].get("rework") or []) - set(c["build"].get("regression") or [])),
-            "code_files": sorted(f for f in imp["code_mentions"] if not match(f, c["files"]) and not any(f in (t.get("paths") or []) for t in c["tests"].get("remove") or [])),
+    rv = review_scope(c)
+    covered = d_units | rv
+    gaps = {"design_units": sorted(u for u in set(imp["design_units"]) | set(imp["screens"]) if u not in covered and G.norm(u) not in covered),
+            "batches": [],
+            "code_files": sorted(f for f in imp["code_mentions"] if not match(f, c["files"]) and f not in rv
+                                 and not any(f in (t.get("paths") or []) for t in c["tests"].get("remove") or [])),
             "planning_ids": []}
     if pdiff and pdiff.get("known"):
         actual = set(pdiff["added"]) | set(pdiff["modified"]) | set(pdiff["removed"])
         gaps["planning_ids"] = sorted(actual - declared)
     return gaps
+
+
+def gap_fill_hint(gaps: dict, risk_warnings: list | None = None) -> dict:
+    """공백을 메우는 계약 보완 제안(AI가 승인 요청 전에 반영 — 사용자 개입 아님). 바꾸지 않을 영향은 review, 위험은 risky_ops."""
+    hint = {}
+    if gaps.get("design_units") or gaps.get("code_files"):
+        hint["review"] = sorted(set(gaps.get("design_units") or []) | set(gaps.get("code_files") or []))
+        hint["review_note"] = "바꿀 단위는 design.units/files로, 바꾸지 않을 영향은 review로 옮깁니다"
+    if risk_warnings:
+        hint["risky_ops"] = sorted({x.split(":", 1)[1] for x in risk_warnings})
+        hint["risky_ops_note"] = "재작업 배치가 계획에서 받은 위험 태그입니다. 이 패키지에서 그 배치를 재작업하려면 계약 risky_ops에 태그로 적어 함께 승인받습니다"
+    if gaps.get("planning_ids"):
+        hint["ids"] = gaps["planning_ids"]
+    return hint
+
+
+# 계약 개정 분류(P3): 승인된 의도를 바꾸지 않는 기술적 개정은 엔진이 검증해 이전 승인을 승계합니다.
+# 실질 변경(새 요구사항·정책·권한·디자인 범위·위험 증가·검증 완화)은 사용자 재승인이 필요합니다.
+_GROW_IS_SUBSTANTIVE = {"design.units": True, "design.screens": True, "design.files": True, "files": True, "build.rework": True,
+                        "tests.remove": True, "tests.modify": True,
+                        "keep": False, "review": False, "build.regression": False, "tests.add": False, "verification": False}
+
+
+def _contract_list(c: dict, path: str) -> set[str]:
+    cur = c
+    for k in path.split("."):
+        cur = (cur or {}).get(k) if isinstance(cur, dict) else None
+    out = set()
+    for x in cur or []:
+        if isinstance(x, dict):
+            out.add(json.dumps(x, sort_keys=True, ensure_ascii=False))
+        else:
+            s = re.sub(r"\s+", " ", str(x).strip())
+            out.add(s.upper() if re.fullmatch(r"[A-Za-z]+-\d{2,3}(?:-[A-Za-z0-9]+)*|B\d+", s) else s)
+    return {x for x in out if x}
+
+
+def classify_amendment(old: dict, new: dict) -> dict:
+    """계약 revision 사이의 차이를 기술적(technical)·실질적(substantive)으로 분류합니다. 결정적 규칙만 씁니다(문자열 유사도·AI 판단 없음)."""
+    tech, subst = [], []
+    for k in ("purpose", "policy"):
+        if norm_text(str(old.get(k) or "")) != norm_text(str(new.get(k) or "")):
+            subst.append(f"{k} 변경")
+    for k in ("add", "modify", "remove"):
+        o, n = _contract_list(old, f"ids.{k}"), _contract_list(new, f"ids.{k}")
+        if o != n:
+            subst.append(f"요구사항 ID {k}: {sorted(o ^ n)}")
+    if json.dumps(old.get("db_api"), sort_keys=True) != json.dumps(new.get("db_api"), sort_keys=True):
+        subst.append("DB·API 범위 변경")
+    for path, grow_subst in _GROW_IS_SUBSTANTIVE.items():
+        o, n = _contract_list(old, path), _contract_list(new, path)
+        added, removed = sorted(n - o), sorted(o - n)
+        if added:
+            (subst if grow_subst else tech).append(f"{path} 추가: {added}")
+        if removed:
+            (tech if grow_subst else subst).append(f"{path} 제거: {removed}")
+    ot, nt = risk_tags(old.get("risky_ops") or []), risk_tags(new.get("risky_ops") or [])
+    if nt - ot:
+        subst.append(f"위험 작업 추가: {sorted(nt - ot)}")
+    elif _contract_list(old, "risky_ops") != _contract_list(new, "risky_ops"):
+        tech.append(f"위험 표기 정리(정규화 태그 {sorted(nt)}{' 축소' if ot - nt else ' 동일'})")
+    known = set(CONTRACT_KEYS) | {"schema", "review"}
+    for k in sorted((set(old) | set(new)) - known):
+        if json.dumps(old.get(k), sort_keys=True) != json.dumps(new.get(k), sort_keys=True):
+            subst.append(f"알 수 없는 항목 {k} 변경")
+    return {"technical": tech, "substantive": subst}
 
 
 def contract_impact(project: Path, c: dict, pdiff: dict | None) -> dict:
@@ -428,7 +550,7 @@ def cmd_open(project: Path, a) -> None:
                           "이 변경은 디자인에 영향이 있지만 디자인이 v2 변경 요청을 쓸 수 없는 상태입니다(v1 또는 변경 요청 꺼짐). "
                           "디자인 범위 승계를 보장할 수 없어 패키지를 열지 않습니다(아무것도 쓰지 않음). 기존 재개정 경로를 쓰거나 디자인을 v2로 옮긴 뒤 다시 시도하세요.",
                           design_stages=imp.get("stages_affected"), design_v2=v2)
-    gaps = coverage(c, imp, pdiff)
+    gaps = coverage(c, imp, pdiff, project)
     st["seq"] = int(st.get("seq") or 0) + 1
     pid = f"CP-{st['seq']:03d}"
     if pid in st["packages"]:
@@ -465,7 +587,8 @@ def cmd_open(project: Path, a) -> None:
     emit({"ok": True, "id": pid, "status": pk["status"], "mode": mode, "contract": pk["contract"]["md"], "impact": {k: imp[k] for k in (
         "screens", "design_units", "stages_affected", "stages_inherited", "batches", "preview_files", "widened")},
           "gaps": gaps, "approvable": not any(gaps.values()), "preexisting_uncommitted": sorted(dirty),
-          "next": ("계약이 덮지 못한 영향이 있습니다. 계약에 넣어 amend-contract 후 승인 요청" if any(gaps.values())
+          "regression_scope": engine_regression(c, imp), "risk_warnings": risk_gaps(project, c), "fill_hint": gap_fill_hint(gaps, risk_gaps(project, c)),
+          "next": ("계약이 덮지 못한 영향이 있습니다. fill_hint대로 계약을 보완해 amend-contract 후 승인 요청(승인 전 보완은 사용자 개입이 아님)" if any(gaps.values())
                    else f"{pk['contract']['md']}를 사용자에게 보여 주고 1차 승인 문장을 받아 approve-contract --id {pid} --note")})
 
 
@@ -475,21 +598,53 @@ def cmd_amend(project: Path, a) -> None:
     if pk["status"] not in ("awaiting_contract_approval", "executing", "escalated"):
         raise Blocked("invalid_transition", f"{pk['id']} 상태가 {pk['status']}입니다.")
     c = load_contract(Path(a.contract))
-    rev = pk["contract"]["revision"] + 1
+    old_c = copy.deepcopy(pk["contract"]["scope"])
+    old_rev = pk["contract"]["revision"]
+    rev = old_rev + 1
     pdiff = pk.get("planning_diff")
     if (pk.get("planning") or {}).get("proposal") or pk["base"]["planning"]["mode"] == "adopt":
         pdiff = current_planning_diff(project, pk["base"]["planning"]["approved_hashes"])
     imp = contract_impact(project, c, pdiff)
-    gaps = coverage(c, imp, pdiff)
+    gaps = coverage(c, imp, pdiff, project)
+    cls = classify_amendment(old_c, c)
+    last = (pk.get("contract_approvals") or [None])[-1]
+    # 기술적 개정 승계: 직전 revision이 승인돼 실행 중(또는 멈춤)이고, 실질 변경이 없고, 공백이 없고, 영향 범위가 넓어지지 않을 때만
+    prev_scope = set((last or {}).get("impact_scope") or (pk["impact"]["design_units"] + pk["impact"]["screens"]))
+    widened = sorted((set(imp["design_units"]) | set(imp["screens"])) - prev_scope - set(c["design"].get("units") or []) - set(c["design"].get("screens") or []))
+    technical = (pk["status"] in ("executing", "escalated") and last is not None and last.get("revision") == old_rev
+                 and not cls["substantive"] and not any(gaps.values()) and not widened)
     cjson = project / pk["contract"]["file"]
     cjson.write_text(json.dumps(c, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     (project / pk["contract"]["md"]).write_text(render_contract(pk["id"], c, rev, imp, gaps), encoding="utf-8")
     pk["contract"].update(revision=rev, sha256=sha256_file(cjson), scope=c)
-    pk.update(impact=imp, gaps=gaps, status="awaiting_contract_approval")  # 확대된 계약은 이전 승인을 재사용하지 않음
-    log(pk, "contract_amended", revision=rev, reason=(a.reason or "").strip()[:200])
+    log(pk, "contract_amended", revision=rev, reason=(a.reason or "").strip()[:200], technical=cls["technical"][:20], substantive=cls["substantive"][:20])
+    if technical:
+        rec = {"revision": rev, "contract_sha256": pk["contract"]["sha256"], "impact_digest": imp["digest"], "base": base_digest(project, pk),
+               "statement": None, "kind": "technical_carry", "carried_from": {"revision": old_rev, "digest": last["digest"]},
+               "changes": cls["technical"], "impact_scope": sorted(prev_scope),
+               "user_scope": last.get("user_scope") or user_scope_of(old_c), "at": now()}
+        rec["digest"] = digest({k: v for k, v in rec.items() if k not in ("statement", "at")})
+        pk["contract_approvals"].append(rec)
+        pk.update(impact=imp, gaps=gaps, status="executing")
+        log(pk, "contract_approval_carried", revision=rev, digest=rec["digest"][:12], changes=cls["technical"][:20])
+        save(project, st)
+        emit({"ok": True, "id": pk["id"], "status": "executing", "revision": rev, "approval_carried": True, "technical_changes": cls["technical"],
+              "gaps": gaps, "next": "기술적 개정(승인된 의도·위험·검증 기준 불변)이라 이전 계약 승인을 승계했습니다. 사용자 재승인 없이 계속 진행합니다."})
+    pk.update(impact=imp, gaps=gaps, status="awaiting_contract_approval")  # 실질적으로 바뀐 계약은 이전 승인을 재사용하지 않음
     save(project, st)
     emit({"ok": True, "id": pk["id"], "status": pk["status"], "revision": rev, "gaps": gaps, "approvable": not any(gaps.values()),
-          "next": "개정된 계약을 사용자에게 보여 주고 새 승인 문장을 받아 approve-contract(이전 승인 재사용 불가)"})
+          "substantive_changes": cls["substantive"], "technical_changes": cls["technical"], "impact_widened": widened,
+          "risk_warnings": risk_gaps(project, c), "fill_hint": gap_fill_hint(gaps, risk_gaps(project, c)), "approval_carried": False,
+          "next": ("공백을 fill_hint대로 보완해 다시 amend-contract" if any(gaps.values()) else
+                   "실질적 계약 변경입니다. 개정된 계약(substantive_changes)을 사용자에게 보여 주고 새 승인 문장을 받아 approve-contract(이전 승인 재사용 불가)"
+                   if (cls["substantive"] or widened or last is None or last.get("revision") != old_rev) else
+                   "개정된 계약을 사용자에게 보여 주고 새 승인 문장을 받아 approve-contract")})
+
+
+def user_scope_of(c: dict) -> dict:
+    """사용자가 문장으로 승인한 계약의 실행 권한 범위(기술적 개정 승계로 넓어지지 않게 고정)."""
+    b = c.get("build") or {}
+    return {"rework": sorted(b.get("rework") or []), "regression": sorted(b.get("regression") or [])}
 
 
 def base_digest(project: Path, pk: dict) -> dict:
@@ -514,7 +669,10 @@ def cmd_approve_contract(project: Path, a) -> None:
         raise Blocked("approval_reused", "이전 계약 승인 문장을 재사용할 수 없습니다(계약이 바뀌면 새로 승인).")
     bd = base_digest(project, pk)
     rec = {"revision": pk["contract"]["revision"], "contract_sha256": pk["contract"]["sha256"], "impact_digest": pk["impact"]["digest"],
-           "base": bd, "statement": note, "at": now()}
+           "base": bd, "statement": note, "kind": "user",
+           # 승인 시점 영향 범위: 이후 영향이 넓어져도 새로 잡힌 단위는 승인 없이 바꿀 수 없음(검토만)
+           "impact_scope": sorted(set(pk["impact"]["design_units"]) | set(pk["impact"]["screens"])),
+           "user_scope": user_scope_of(pk["contract"]["scope"]), "at": now()}
     rec["digest"] = digest({k: v for k, v in rec.items() if k not in ("statement", "at")})
     pk["contract_approvals"].append(rec)
     pk["status"] = "executing"
@@ -570,15 +728,23 @@ def cmd_snapshot_planning(project: Path, a) -> None:
     pdiff = current_planning_diff(project, base["approved_hashes"])
     c = pk["contract"]["scope"]
     imp = contract_impact(project, c, pdiff)
-    gaps = coverage(c, imp, pdiff)
-    if any(gaps.values()):
-        escalate(project, st, pk, "planning_or_impact", gaps)
+    gaps = coverage(c, imp, pdiff, project)
+    # 실질적 계약 변경(계약에 없는 요구사항 ID·위험)만 멈춥니다. 영향 분석이 넓어진 것(디자인 단위·코드 언급·배치)은
+    # 요구사항 변경이 아니므로 검토·회귀 범위로 기록하고 계속합니다. 새로 잡힌 단위는 승인 범위가 아니므로 바꿀 수 없고(바꾸면 멈춤)
+    # 최종 묶음 전에 review 근거가 필요합니다(P1·P3).
+    if gaps.get("planning_ids"):
+        escalate(project, st, pk, "planning_or_impact", {k: v for k, v in gaps.items() if v})
+    expanded = {k: gaps[k] for k in ("design_units", "code_files") if gaps.get(k)}
+    if expanded:
+        pk["impact_expanded"] = {"at": now(), **expanded}
+        log(pk, "impact_expanded", **{k: v[:50] for k, v in expanded.items()})
     pk["planning"]["proposal"] = {"revision": rev, "hashes": cur, "mode": base["mode"], "at": now()}
     pk["planning_diff"], pk["impact"] = pdiff, imp
     log(pk, "planning_snapshot", revision=rev)
     save(project, st)
     emit({"ok": True, "id": pk["id"], "planning_proposal": pk["planning"]["proposal"], "diff": pdiff,
           "impact": {k: imp[k] for k in ("screens", "stages_affected", "stages_inherited", "batches", "dangling_refs")},
+          "regression_scope": engine_regression(c, imp), "impact_expanded_review_only": expanded,
           "next": "디자인 영향이 있으면 product_design.py change open --package " + pk["id"]})
 
 
@@ -597,7 +763,10 @@ def cmd_snapshot_plan(project: Path, a) -> None:
     ob = {b["id"]: b for b in oldp.get("batches") or []}
     nb = {b["id"]: b for b in newp.get("batches") or []}
     changed = sorted(k for k in set(ob) | set(nb) if ob.get(k) != nb.get(k))
-    allowed = set(pk["contract"]["scope"]["build"].get("rework") or []) | set(pk["contract"]["scope"]["build"].get("regression") or [])
+    # 계획 배치 정의 변경은 사용자가 문장으로 승인한 계약 범위(재작업·회귀)에서만(기술적 개정 승계로 늘어난 회귀 배치는 계획 변경 권한이 아님)
+    us = ((pk.get("contract_approvals") or [{}])[-1].get("user_scope")) or user_scope_of(pk["contract"]["scope"])
+    allowed = (set(pk["contract"]["scope"]["build"].get("rework") or []) & set(us.get("rework") or [])) | \
+              (set(pk["contract"]["scope"]["build"].get("regression") or []) & set(us.get("regression") or []))
     out_of = [k for k in changed if k not in allowed]
     if out_of:
         escalate(project, st, pk, "plan_batches", out_of)
@@ -612,11 +781,15 @@ def cmd_review(project: Path, a) -> None:
     pk = require_executing(project, st, a.id)
     if not (a.reason or "").strip():
         raise Blocked("reason_required", "바꾸지 않은 근거(--reason)가 필요합니다(최종 승인 때 사용자에게 보여 줌).")
-    known = set(pk["impact"]["design_units"]) | set(pk["impact"]["screens"]) | set(pk["impact"]["preview_files"]) | set(pk["impact"]["batches"])
-    if a.unit not in known:
-        raise Blocked("unknown_unit", f"{a.unit}은 이 패키지의 영향 단위가 아닙니다.", known=sorted(known))
-    pk["design"]["reviewed_unchanged"] = [x for x in pk["design"]["reviewed_unchanged"] if x["unit"] != a.unit] + [
-        {"unit": a.unit, "reason": a.reason.strip(), "at": now()}]
+    known = set(pk["impact"]["design_units"]) | set(pk["impact"]["screens"]) | set(pk["impact"]["preview_files"]) | set(pk["impact"]["batches"]) \
+        | set((pk["contract"]["scope"].get("build") or {}).get("regression") or []) | set(pk["impact"].get("code_mentions") or {})
+    units = [u.strip() for u in re.split(r"[,\s]+", a.unit or "") if u.strip()]  # 같은 근거의 여러 단위를 한 번에(쉼표 구분)
+    bad = [u for u in units if u not in known]
+    if not units or bad:
+        raise Blocked("unknown_unit", f"{', '.join(bad) or '(없음)'}은 이 패키지의 영향 단위가 아닙니다.", known=sorted(known))
+    ts = now()
+    pk["design"]["reviewed_unchanged"] = [x for x in pk["design"]["reviewed_unchanged"] if x["unit"] not in units] + [
+        {"unit": u, "reason": a.reason.strip(), "at": ts} for u in units]
     save(project, st)
     emit({"ok": True, "id": pk["id"], "reviewed_unchanged": pk["design"]["reviewed_unchanged"]})
 
@@ -676,6 +849,16 @@ def design_package_cr(project: Path, pid: str) -> dict | None:
     return crs[-1] if crs else None
 
 
+def design_cr_diff_digest(project: Path, cr: dict) -> str | None:
+    """패키지 디자인 변경의 현재 차이 digest(읽기 전용, /product-design 판정 함수 재사용). 계산할 수 없으면 None."""
+    try:
+        import pd_change as CH  # noqa: PLC0415
+        dst = json.loads((project / ".ai-workflow/design.json").read_text(encoding="utf-8"))
+        return CH.cr_diff(project, dst, cr)["digest"]
+    except Exception:  # noqa: BLE001
+        return None
+
+
 def final_bundle(project: Path, pk: dict) -> dict:
     """최종 통합 승인 묶음. 산출물·검증 결과 digest에 결합합니다. 조건이 안 되면 Blocked."""
     problems = []
@@ -693,12 +876,18 @@ def final_bundle(project: Path, pk: dict) -> dict:
         problems.append(f"범위 밖 변경: {v['out_of_scope'] + v['risky']}")
     imp = pk["impact"]
     cr = design_package_cr(project, pk["id"])
-    reviewed = {x["unit"] for x in pk["design"]["reviewed_unchanged"]}
+    contract_review = review_scope(c)
+    reviewed = {x["unit"] for x in pk["design"]["reviewed_unchanged"]} | contract_review  # 계약 검토 범위는 승인된 '바꾸지 않음'
     design = {"cr": None}
     changed_units: set[str] = set()
     if cr:
         if cr["status"] != "awaiting_confirmation":
             problems.append(f"디자인 변경({cr['id']})이 검증·제출(submit) 상태가 아닙니다(현재 {cr['status']})")
+        else:
+            cur_d = design_cr_diff_digest(project, cr)
+            if cur_d is not None and cur_d != (cr.get("submitted") or {}).get("diff_digest"):
+                # 제출 뒤 디자인 파일이 바뀌면(예: 프리뷰 파일 이동) finalize가 changed_since_submit으로 멈춤 → 최종 승인 전에 미리 막음
+                problems.append(f"디자인 변경({cr['id']})을 제출한 뒤 디자인 파일이 바뀌었습니다. change verify → change submit을 다시 합니다")
         design = {"cr": cr["id"], "cr_uid": cr["uid"], "submitted_digest": (cr.get("submitted") or {}).get("digest"),
                   "verification_digest": digest(cr.get("verification")) if cr.get("verification") else None,
                   "screen_verification": ((cr.get("verification") or {}).get("screen_verification") or {}).get("status")}
@@ -712,7 +901,8 @@ def final_bundle(project: Path, pk: dict) -> dict:
                 from pd_impact import changed_ids
                 from pd_core import strip_fences as _sf
                 changed_units |= set(changed_ids(_sf(old.decode("utf-8", "replace")) if old else "", _sf((project / rel).read_text(encoding="utf-8"))))
-    elif imp["stages_affected"]:
+    elif imp["stages_affected"] and any(u not in reviewed for u in set(imp["design_units"]) | set(imp["screens"])):
+        # 영향 단위가 모두 '바꾸지 않음'(계약 검토 범위 또는 review 근거)이면 빈 디자인 변경을 열 필요가 없습니다(디자인 기준은 finalize가 새 기획으로 rebase)
         problems.append(f"디자인 영향({', '.join(imp['stages_affected'])})이 있는데 패키지 디자인 변경이 없습니다(product_design.py change open --package)")
     # 영향 단위는 바뀌었거나, 바꾸지 않은 근거가 기록돼야 함(직접 참조 없음 ≠ 영향 없음)
     unresolved = []
@@ -730,24 +920,33 @@ def final_bundle(project: Path, pk: dict) -> dict:
         problems.append(f"폐기된 ID의 유효 참조가 남아 있습니다(이력 표기로 바꾸거나 지움): {[(d['file'], d['line'], d['ids']) for d in dangling][:8]}")
     b = build_state(project)
     batches = {}
-    for bid in sorted(set(c["build"].get("rework") or []) | set(c["build"].get("regression") or [])):
+    contract_batches = set(c["build"].get("rework") or []) | set(c["build"].get("regression") or [])
+    # 회귀 검증 범위(P1): 계약 배치 + 엔진 영향 배치 + 이 패키지 기준으로 다시 검증된 배치(공용 파일 변경 등으로 재검증한 배치).
+    # 계약 밖 배치는 재작업 권한이 없고(batch-start 차단) 검증만 했으므로, 최종 승인은 기존 승인을 승계할 때만 기록됩니다(package-finalize).
+    engine_batches = set(engine_regression(c, imp)) | {k for k, x in (b.get("batches") or {}).items()
+                                                       if ((x.get("verification") or {}).get("package") == pk["id"]) and k not in contract_batches}
+    for bid in sorted(contract_batches | engine_batches):
         x = (b.get("batches") or {}).get(bid)
+        scope = "rework" if bid in set(c["build"].get("rework") or []) else "regression" if bid in contract_batches else "regression_engine"
         if not x:
-            problems.append(f"계약의 배치 {bid}가 구현 상태에 없습니다")
+            if scope != "regression_engine":
+                problems.append(f"계약의 배치 {bid}가 구현 상태에 없습니다")
             continue
         ver = x.get("verification") or {}
         # 한 번도 구현하지 않은(planned, 제출 기록 없음) 배치는 검증할 코드가 없음: 바꾸지 않은 근거(review)가 있을 때만 '미구현'으로 기록.
-        # regression도 제출되지 않은 배치는 건너뜀(같은 기준). 근거가 없으면 기존처럼 막음
+        # regression도 제출되지 않은 배치는 건너뜀(같은 기준). 근거가 없으면 기존처럼 막음. 엔진 회귀 범위의 미구현 배치는 검증 대상이 없어 그대로 표시
         if x["status"] == "planned" and not (x.get("run") or {}).get("submitted") and bid not in set(c["build"].get("rework") or []):
-            if bid in reviewed:
-                batches[bid] = {"status": "planned", "not_implemented": True, "review": reviewed[bid] if isinstance(reviewed, dict) else True}
+            if bid in reviewed or scope == "regression_engine":
+                batches[bid] = {"status": "planned", "not_implemented": True, "scope": scope,
+                                "review": reviewed[bid] if isinstance(reviewed, dict) else (bid in reviewed or "엔진 회귀 범위 — 구현 없음")}
                 continue
             problems.append(f"{bid}는 구현되지 않은 배치입니다. 바꾸지 않는 근거를 review --unit {bid}로 남기거나 계약에서 뺍니다")
             continue
         if x["status"] not in ("verified", "approved") or ver.get("package") != pk["id"]:
-            problems.append(f"{bid}가 패키지 기준으로 검증되지 않았습니다(상태 {x['status']}, 기준 {ver.get('package')})")
+            problems.append(f"{bid}가 패키지 기준으로 검증되지 않았습니다(상태 {x['status']}, 기준 {ver.get('package')})"
+                            + (" — 영향 배치 회귀 검증(regression)이 필요합니다" if scope == "regression_engine" else ""))
         batches[bid] = {"status": x["status"], "run_id": ver.get("run_id"), "digest": ver.get("digest"), "package": ver.get("package"),
-                        "ui_evidence": (ver.get("ui") or {}).get("evidence_digest")}
+                        "ui_evidence": (ver.get("ui") or {}).get("evidence_digest"), "scope": scope}
     reg = pk.get("regression") or {}
     if not reg.get("ok"):
         problems.append("전체 회귀(regression)가 통과한 기록이 없습니다")
@@ -1012,6 +1211,7 @@ def main() -> None:
             s.add_argument("--available", default="")
     a = ap.parse_args()
     project = Path(a.project).resolve()
+    project_for_render[:] = [project]
     try:
         a.fn(project, a)
     except Blocked as e:

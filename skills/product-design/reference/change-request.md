@@ -305,10 +305,15 @@ digest(SHA-256)는 **내용 지문**입니다. **암호학적 서명이 아니�
 
 ## 10. 변경 패키지(`/product-change`) 연동
 
-**Type C 처리 경로**(디자인만 바뀌고 기획 ID 변경이 없는 경우): `/product-change`에서 `ids`를 비우고 `design.screens`(영향 화면, 공용 컴포넌트를 바꾸면 그 컴포넌트를 쓰는 화면 포함)·`design.units`(바뀌는 VD·CMP 등)·`build.regression`(영향 화면 배치)을 적은 계약으로 엽니다. 이후 계약 1차 승인 → `change open --package` → 수정 → `change verify`(영향 화면 실측) → `change submit` → 회귀 → 최종 통합 2차 승인 → finalize. 기획 단계는 건너뛰고, 디자인 단계 revision은 그대로이며 패치(kind `package`)만 추가됩니다. 단계 제출이 아니므로 디자인 탐색 의무(`exploration_required`)도 적용되지 않습니다. 토큰·테마를 바꾸려면 계약 `design.units`에 `"tokens"`가 있어야 합니다(Type D 성격이므로 계약에 명시). Type B Amendment 경로와 D·E의 기존 처리 정책은 그대로이며, 기획 변경을 포함하는 패키지는 기존 조건 그대로 쓸 수 있습니다.
+**Type C 처리 경로**(디자인만 바뀌고 기획 ID 변경이 없는 경우): `/product-change`에서 `ids`를 비우고 `design.screens`(영향 화면, 공용 컴포넌트를 바꾸면 그 컴포넌트를 쓰는 화면 포함)·`design.units`(바뀌는 VD·CMP 등)·`build.regression`(영향 화면 배치)을 적은 계약으로 엽니다. 이후 계약 1차 승인 → `change open --package` → 수정 → `change verify`(영향 화면 실측) → `change submit` → 회귀 → 최종 통합 2차 승인 → finalize. 기획 단계는 건너뛰고, 디자인 단계 revision은 그대로이며 패치(kind `package`)만 추가됩니다. 단계 제출이 아니므로 디자인 탐색 의무(`exploration_required`)도 적용되지 않습니다. 토큰·테마를 바꾸려면 계약 `design.units`에 `"tokens"`가 있어야 합니다(Type D 성격이므로 계약에 명시).
 
-- `change open --package CP-###`: 진행 중 패키지의 계약 승인이 유효할 때만 엽니다. 범위 = 계약 디자인 단위·화면 + 엔진 영향 범위(영향 단위·화면·씨앗·폐기 ID·추가 ID).
-- 범위 검사(`contract_scope_exceeded`): 디자인 문서의 바뀐 ID(펜스 코드 제외, VD 블록 차이 포함)가 범위 밖이면 멈춥니다. 바뀐 줄이 모두 허용 하위 ID 행(예: FLOW-005-S7d)이면 상위 블록(FLOW-005) 변경으로 보지 않습니다. 프리뷰 파일은 허용 화면 closure 안, 토큰·테마는 계약 `tokens`가 있을 때만.
+**유형별 경로(엔진 `change plan`의 `route`)**: A → `/product-build`(구현 수정·회귀), B → `/product-design change`(Amendment CR, 확인 1회), C → `/product-change` 변경 패키지, D → 변경 패키지를 쓸 수 있으면 `/product-change`(계약에 `tokens` 명시 → 영향 화면 전체·전체 배치 회귀, 엄격한 영향 판정 유지), 아니면 `route.fallback`(reopen·재승인), E → 변경 패키지를 쓸 수 있으면 `/product-change`(기획 ID 계약), 아니면 `route.fallback`(`/product-start` T9 재검토). D·E의 `owner`는 계약을 소유하는 Skill(디자인·기획)이고 `via`가 실행 경로입니다. 변경 패키지를 쓸 수 없는 경우(기능 미사용·디자인 v1·진행 중 단계)에만 fallback을 안내합니다.
+
+- `change open --package CP-###`: 진행 중 패키지의 계약 승인이 유효할 때만 엽니다. 범위 = 계약 디자인 단위·화면 + **계약 승인 시점의** 엔진 영향 범위(영향 단위·화면·씨앗·폐기 ID·추가 ID) − 계약 검토 범위(`review`, 바꾸지 않기로 한 단위). 승인 뒤 넓어진 영향은 검토 대상일 뿐 변경 권한이 아닙니다.
+- 범위 검사(`contract_scope_exceeded`): 디자인 문서의 바뀐 ID(펜스 코드 제외, VD 블록 차이 포함)가 범위 밖이면 멈춥니다. 바뀐 ID = 바뀐 헤딩 블록의 ID + 바뀐 줄에서 실제로 추가·삭제된 ID + 바뀐 표 행·목록 항목의 주인 ID(첫 칸). 같은 줄에 그대로 있던 다른 ID는 세지 않습니다(짝지을 수 없는 추가·삭제 줄은 그 줄의 모든 ID). 바뀐 줄이 모두 허용 하위 ID 행(예: FLOW-005-S7d)이면 상위 블록(FLOW-005) 변경으로 보지 않습니다. 프리뷰 파일은 허용 화면 closure 안, 토큰·테마·04 토큰 표·07 전역 시각 정책 값(4절)은 계약 `tokens`가 있을 때만.
+- 패키지 진행 중 새로 만든 프리뷰 파일(화면 분리 컴포넌트·CSS)은 패키지 디자인 변경의 범위입니다(승인 프리뷰 무효 `approved_modified`로 보지 않음). 바꿀 수 있는지는 위 closure 규칙으로 판정합니다.
+- **변경 내용 기준 영향 화면**(M1·패키지 공통): manifest는 바뀐 화면 항목만, 어느 화면 closure에도 없는 코드(화면 등록표 등)는 바뀐 줄이 모두 한 화면 ID만 적고 있으면 그 화면만, 여러 화면이 쓰는 CSS는 바뀐 선택자의 클래스를 closure 코드에 적은 화면만 영향으로 봅니다(`screens_basis`). CSS 변수 정의 변경, 요소·`:root`·ID 선택자, `@keyframes`·`@font-face`·`@import`, 클래스를 어느 화면에서도 찾지 못함, `tokens.css`는 기존처럼 파일 단위(전체) 판정입니다.
+- 제출(`awaiting_confirmation`)한 패키지 디자인 변경은 패키지가 `executing`인 동안 `change verify` → `change submit`으로 다시 제출할 수 있습니다(이전 제출본은 `submission_history`에 보관). `submit-final`은 제출 이후 디자인 파일이 바뀌었으면 미리 막습니다(finalize의 `changed_since_submit` 예방).
 - 패키지 CR은 `change approve`로 승인하지 않습니다(`package_cr_final_only`). `change submit`까지 한 뒤 패키지 최종 통합 승인 → `change package-finalize --package`가 영향 단계만 범위 rebase하고 Amendment(kind `package`, `package` 필드)를 덧붙입니다. 실패하면 되돌립니다(`rollback_on_failure`).
 - 패키지 CR의 변경 diff에서는 기획 문서와 `state.yaml`을 다른 범위로 세지 않습니다(기획은 패키지가 따로 관리).
 

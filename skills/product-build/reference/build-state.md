@@ -180,6 +180,10 @@ preview waiver는 **프리뷰 승인만** 대신하는 공식 예외 경로입�
 - 패키지가 진행 중이면 입력 기준선의 기획은 패키지 제안(`planning.package`)이고, 계약 승인이 유효한 동안 기획 변경으로 계획이 outdated가 되지 않습니다.
 - 재작업 배치(`build.rework`)는 `batch-start`가 새 실행으로 시작합니다(이전 run 기록은 보관). `verify` 결과에는 패키지 표식이 붙고, 최종 묶음은 재작업·회귀 배치가 패키지 표식으로 검증되었는지 확인합니다.
 - 계약 범위 밖 파일·위험 작업·테스트 변경은 막습니다. 테스트 삭제는 계약 `tests.remove`의 AC 단위만 허용합니다(같은 파일의 다른 AC 단위 삭제·assert 완화는 차단).
-- 패키지 진행 중 `approve batch`는 `package_pending`. 최종 통합 승인 후 `package-finalize --package`가 계획을 reopen·submit·approve하고 패키지 기준으로 검증된 배치의 승인을 승계합니다.
+- 패키지 진행 중 `approve batch`는 `package_pending`. 최종 통합 승인 후 `package-finalize --package`가 계획 제안이 있으면 계획을 reopen·submit·approve하고 패키지 기준으로 검증된 배치의 승인을 승계합니다.
+- **계획 기준 승계**: 계획 제안이 없는 패키지(계획 파일 불변)는 `package-finalize`가 계획 승인의 입력 기준(기획 revision·해시, 디자인 패치)을 패키지가 공식화한 새 기준으로 승계합니다(`plan.approved.kind = package_baseline_carry`, `last_approved` 보존, history `baseline_carried`). 조건: 계획 파일이 승인본과 같음, 입력 변화가 모두 이 패키지(최종 묶음의 기획 제안·승인 패치 체인)로 설명됨, 새 기준에서 계획 검증 통과. 하나라도 어긋나면 멈추고(`plan_baseline_not_explained`·`plan_invalid_after_package`) 계획을 outdated로 숨기지 않습니다. 다시 실행해도 같은 결과입니다.
+- **회귀 검증 범위**: 패키지 진행 중에는 같은 패키지의 디자인 변경이 영향 화면 배치의 `verify`를 막지 않습니다(`design_change_pending` 예외, 계약 밖 배치 포함). 계약 밖 배치는 재작업(`batch-start`)이 `package_active`로 막히므로 풀리는 것은 패키지 표식이 붙는 회귀 검증뿐입니다. 이렇게 재검증한 계약 밖 배치는 최종 묶음에 `regression_engine`으로 표시되고, finalize는 **기존 승인이 있던 배치만** 승인을 승계합니다(패키지 전 승인이 없던 배치의 첫 승인은 대신하지 않음).
+- **위험 배치 시작**: 재작업 배치의 계획상 위험은 정규화된 위험 태그(`risk:data_loss,permission` → `data_loss`·`permission`)로 계약 `risky_ops`와 비교합니다. '계획에서 사용자 승인 지정'·'프로필 기본값 user' 같은 승인 방식 사유는 위험 태그가 아니며, 사용자가 승인한 계약이 그 배치를 재작업으로 적은 것이 시작 확인을 대신합니다(기록: `confirmations[kind=risk].covered_by`).
+- **미커밋 파일**: 패키지 재작업 배치 시작 때 범위 안 미커밋 파일이 (1) 패키지 시작 전 기록·보관한 사용자 작업과 같은 내용이거나 (2) 이 패키지가 열린 뒤 시작한 다른 배치 실행이 제출한 내용·패키지 제안·제출된 패키지 디자인 변경과 같은 내용이면 확인 없이 기준으로 받아들입니다(`dirty_in_scope`, `package_made`). 그 밖(제출 이후 다시 바뀐 파일 등)은 기존처럼 사용자 확인이 필요합니다.
 - 취소된 패키지 기준으로 한 검증은 stale(승인된 기준이 아님)입니다.
 

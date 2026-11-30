@@ -45,14 +45,29 @@ def norm(i: str) -> str:
 
 
 # ================================================================ 기획 ID 차이
+ID_HEADING = re.compile(r"^(#{2,6}) (~~)?((?:US|AC|FLOW)-\d{3})(~~)?\b.*$", re.M)
+
+
+def _own_heading_text(body: str) -> str:
+    """헤딩 블록 본문에서 그 안에 묶인 하위 ID 헤딩 블록(예: `## US-014` 아래 `### AC-134`)을 뺀 부분.
+    하위 ID 블록은 그 ID로 따로 추적하므로, 하위 AC만 바뀌었을 때 상위 그룹(US)이 바뀐 것으로 세지 않습니다(P3)."""
+    first_nl = body.find("\n")
+    if first_nl < 0:
+        return body
+    head, rest = body[:first_nl + 1], body[first_nl + 1:]
+    m = ID_HEADING.search(rest)
+    return head + (rest[:m.start()] if m else rest)
+
+
 def planning_blocks(text: str) -> dict[str, dict]:
-    """{ID: {"text", "struck"}} — 헤딩 블록(US·AC·FLOW)과 표 행(FR·NFR·C·FLOW 단계)·목록 단계."""
+    """{ID: {"text", "struck"}} — 헤딩 블록(US·AC·FLOW)과 표 행(FR·NFR·C·FLOW 단계)·목록 단계.
+    헤딩 블록의 text는 그 ID 자신의 본문(하위 ID 헤딩 블록 제외)입니다."""
     out: dict[str, dict] = {}
     t = strip_comments(text)
-    for m in re.finditer(r"^(#{2,3}) (~~)?((?:US|AC|FLOW)-\d{3})(~~)?\b.*$", t, re.M):
+    for m in ID_HEADING.finditer(t):
         end = re.compile(rf"^#{{1,{len(m.group(1))}}} ", re.M).search(t, m.end())
         body = t[m.start(): end.start() if end else len(t)]
-        out[m.group(3)] = {"text": body, "struck": bool(m.group(2)) or bool(HISTORY_HINT.search(body.splitlines()[0]))}  # 그 블록 제목 줄만 봄
+        out[m.group(3)] = {"text": _own_heading_text(body), "struck": bool(m.group(2)) or bool(HISTORY_HINT.search(body.splitlines()[0]))}  # 그 블록 제목 줄만 봄
     for line in t.splitlines():
         m = re.match(r"^\s*(?:\|\s*|-\s*)(~~)?((?:FR|NFR)-\d{3}|C-\d{2}|FLOW-\d{3}-S\d+[a-z]?)(~~)?\b(.*)$", line)
         if m and m.group(2) not in out:
@@ -68,9 +83,15 @@ def planning_diff(old_texts: dict[str, str] | None, new_texts: dict[str, str]) -
         return {"known": False, "added": [], "modified": [], "removed": [], "reason": "이전 승인 기획 내용을 확인할 수 없습니다"}
     ob: dict[str, dict] = {}
     nb: dict[str, dict] = {}
+
+    def merge(acc: dict, blocks: dict, f: str) -> None:
+        """같은 ID가 여러 문서에 있으면(03 스토리 정의 + 05의 그룹 제목) 문서별 본문을 모두 비교합니다(뒤 문서가 앞 문서를 덮어 변경을 놓치지 않음)."""
+        for k, v in blocks.items():
+            cur = acc.get(k)
+            acc[k] = {"text": (cur["text"] + f"\n@@{f}\n" if cur else f"@@{f}\n") + v["text"], "struck": bool(cur and cur["struck"]) or v["struck"]}
     for f in PLANNING_FILES:
-        ob.update(planning_blocks(old_texts.get(f, "")))
-        nb.update(planning_blocks(new_texts.get(f, "")))
+        merge(ob, planning_blocks(old_texts.get(f, "")), f)
+        merge(nb, planning_blocks(new_texts.get(f, "")), f)
     active_old = {k for k, v in ob.items() if not v["struck"]}
     active_new = {k for k, v in nb.items() if not v["struck"]}
     removed = sorted(active_old - active_new)
