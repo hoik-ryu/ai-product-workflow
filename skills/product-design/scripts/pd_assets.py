@@ -229,6 +229,11 @@ def _cr_allows(st: dict, reg: dict, act: str, aid: str | None) -> bool:
         if act == "confirm" and aid not in snap and aid in reg.get("assets", {}) and (sc.get("successor_pending") or sc.get("successors")) \
                 and aid not in (cr["base"].get("registry") or {}):
             return True
+        # 계약 승인된 변경 패키지의 디자인 변경: 승인 스냅샷과 그 변경의 기준에 없던 새 자산만 권리 확인 허용
+        # (기존 자산의 교체·재확인은 여전히 차단 — 결과는 패키지 최종 승인·finalize로만 유효 기준이 됨)
+        if act == "confirm" and cr.get("package") and aid not in snap and aid in reg.get("assets", {}) \
+                and aid not in (cr["base"].get("registry") or {}):
+            return True
     return False
 
 

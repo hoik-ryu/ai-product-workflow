@@ -1370,9 +1370,12 @@ def final_bundle(project: Path, pk: dict) -> dict:
     design = {"cr": None}
     changed_units: set[str] = set()
     if cr:
-        if cr["status"] != "awaiting_confirmation":
+        # finalize가 멈춰 resume --reopen으로 돌아온 패키지: 디자인 finalize가 이미 끝나 CR이 approved면 그대로 인정(같은 CR, 재공식화 없음)
+        design_finalized = (bool(pk.get("final_history")) and bool(((pk.get("finalize") or {}).get("design") or {}).get("done"))
+                            and cr["status"] == "approved")
+        if cr["status"] != "awaiting_confirmation" and not design_finalized:
             problems.append(f"디자인 변경({cr['id']})이 검증·제출(submit) 상태가 아닙니다(현재 {cr['status']})")
-        else:
+        elif not design_finalized:
             cur_d = design_cr_diff_digest(project, cr)
             if cur_d is not None and cur_d != (cr.get("submitted") or {}).get("diff_digest"):
                 # 제출 뒤 디자인 파일이 바뀌면(예: 프리뷰 파일 이동) finalize가 changed_since_submit으로 멈춤 → 최종 승인 전에 미리 막음
@@ -1451,7 +1454,15 @@ def final_bundle(project: Path, pk: dict) -> dict:
         problems.append("회귀 이후 파일이 바뀌었습니다(regression 다시 실행)")
     plan_prop = (pk.get("build") or {}).get("plan_proposal")
     if plan_prop and G.file_hashes(project, PLAN_FILES) != plan_prop["hashes"]:
-        problems.append("구현 계획이 snapshot-plan 이후 바뀌었습니다")
+        # finalize의 build 단계가 이 패키지 최종 승인으로 계획을 이미 공식 승인하며 사람용 문서(00-implementation-plan.md)만 다시 만든 경우
+        # (멈춘 finalize를 resume --reopen으로 되돌린 뒤 재제출): 계획 JSON·프로필이 제안과 같으면 바뀐 것으로 보지 않습니다
+        now_h = G.file_hashes(project, PLAN_FILES)
+        bpath = project / ".ai-workflow/build.json"
+        bappr = ((json.loads(bpath.read_text(encoding="utf-8")) if bpath.is_file() else {}).get("plan") or {}).get("approved") or {}
+        regen_only = (bool(pk.get("final_history")) and str(bappr.get("statement") or "").startswith(f"[{pk['id']} 최종 통합 승인")
+                      and all(now_h.get(f) == plan_prop["hashes"].get(f) for f in PLAN_FILES if f != "docs/build/00-implementation-plan.md"))
+        if not regen_only:
+            problems.append("구현 계획이 snapshot-plan 이후 바뀌었습니다")
     execution = None
     if contract_scale(c):  # 작업 규모를 적은 계약만(적지 않은 기존 계약의 묶음 형식은 그대로)
         problems += [f"[execution] {g}" for g in execution_gaps(project, c, imp)]
@@ -1618,8 +1629,13 @@ def cmd_resume(project: Path, a) -> None:
     if getattr(a, "reopen", False):
         # 최종 승인 대기 → 실행 상태(공식 전이): 제출 묶음은 이력으로 보존하고 승인으로 기록하지 않습니다.
         # 검증·회귀 결과는 건드리지 않습니다(submit-final이 다시 유효성을 판정).
-        if pk["status"] != "awaiting_final_approval":
-            raise Blocked("invalid_transition", f"--reopen은 최종 승인 대기 패키지에만 씁니다({pk['id']} 상태 {pk['status']}).")
+        # 예외 1가지: finalize의 build 단계가 '배치 검증 기록이 최종 묶음과 다름'(package_batch_changed)으로 멈춘 경우.
+        # 승인된 묶음으로는 끝낼 수 없으므로 실행 상태로 돌려 다시 제출·승인합니다. 끝난 기획·디자인 finalize 기록은 유지합니다.
+        build_step = (pk.get("finalize") or {}).get("build") or {}
+        stuck = (pk["status"] == "finalizing" and not build_step.get("done")
+                 and (build_step.get("detail") or {}).get("error") == "package_batch_changed")
+        if pk["status"] != "awaiting_final_approval" and not stuck:
+            raise Blocked("invalid_transition", f"--reopen은 최종 승인 대기 패키지(또는 finalize가 package_batch_changed로 멈춘 패키지)에만 씁니다({pk['id']} 상태 {pk['status']}).")
         reason = (getattr(a, "reason", "") or "").strip()
         if not reason:
             raise Blocked("reason_required", "실행 상태로 되돌리는 사유(--reason)가 필요합니다.")

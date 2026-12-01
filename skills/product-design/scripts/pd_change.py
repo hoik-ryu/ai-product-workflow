@@ -2071,6 +2071,8 @@ def _change_snapshot(project: Path, st: dict, cr: dict, ev: dict, eff: dict) -> 
         old_snap = dd.get("assets") or {}
         ta = {}
         allowed = set(cr["scope"].get("assets") or []) | set(ev["successors"].values())
+        if cr.get("package"):  # 변경 패키지: 승인 스냅샷·이 변경의 기준에 없던 새 자산 추가만(기존 자산 변경은 계속 범위 밖)
+            allowed |= {a for a in new_snap if a not in old_snap and a not in (cr["base"].get("registry") or {})}
         for aid in sorted(set(old_snap) | set(new_snap)):
             if old_snap.get(aid) != new_snap.get(aid):
                 if aid not in allowed:

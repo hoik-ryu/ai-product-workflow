@@ -112,6 +112,27 @@ def s1_retire(d, root):
     check("S1d 패키지 제안 기획을 임시 기준으로 인정: 디자인 승인이 일괄 무효화(outdated)되지 않음", code == 0 and chk["status"] == "approved"
           and F.state(d)["validity"]["status"] == "valid", chk.get("error"))
     P.ok(pd, d, "change", "open", "--package", "CP-001")
+    # 패키지 디자인 변경 중 새 자산 권리 확인: 승인 스냅샷·CR 기준에 없던 새 자산만 허용, 기존 승인 자산 재확인은 계속 차단(복사본에서 확인)
+    d3 = d.parent / (d.name + "-asset-copy")
+    shutil.copytree(d, d3)
+    (d3.parent / "new-banner.png").write_bytes(F.png_rgba(8, 4, lambda x, y: (10, 200, 180, 255)))
+    code_a, ra = pd(d3, "explore-asset", "add", "--file", d3.parent / "new-banner.png", "--kind", "image", "--role", "decorative",
+                    "--source", "self_made", "--license", "own", "--refs", "SCR-001")
+    code_c, rc = pd(d3, "explore-asset", "confirm", "--id", ra.get("asset", "AST-002"), "--license", "own", "--note", "직접 만든 새 배너(테스트 시뮬레이션)")
+    code_o, ro_ = pd(d3, "explore-asset", "confirm", "--id", "AST-001", "--license", "own", "--note", "재확인 시도")
+    check("S1d2 패키지 디자인 변경 중 새 자산 권리 확인은 허용, 승인된 기존 자산 재확인은 차단(assets_locked_by_approval)",
+          code_a == 0 and code_c == 0 and code_o == 2 and ro_.get("error") == "assets_locked_by_approval", (ra, rc, ro_))
+    # 새 자산을 승인 VD 관련에 연결 → 패키지 디자인 변경 제출 시 승인 스냅샷에 '새 자산 추가'만 허용(asset_outside_scope 아님)
+    dd = d3 / "docs/design/07-design-direction.md"
+    t07 = dd.read_text()
+    new_id = ra.get("asset", "AST-002")
+    dd.write_text(t07.replace("UXD-001, AST-001", f"UXD-001, AST-001, {new_id}", 1))
+    code_v, rv = pd(d3, "change", "verify", "--id", "CR-001")
+    code_s, rs_ = pd(d3, "change", "submit", "--id", "CR-001")
+    check("S1d3 패키지 디자인 변경: 권리 확인된 새 자산을 VD에 연결해 제출 가능(승인 스냅샷에 새 자산 추가만 허용)",
+          "UXD-001, AST-001, " + new_id in dd.read_text() and code_v == 0 and code_s == 0, (rv.get("checks"), rs_.get("error"), rs_.get("message")))
+    shutil.rmtree(d3)
+    (d3.parent / "new-banner.png").unlink()
     P.retire_design(d)
     code, out = pc(d, "plan", "--ids", root / "ids.json")
     check("C6 폐기 ID의 유효 참조(정리 필요)와 이력 참조(취소선) 구분: 정리 전 유효 참조 → 정리 후 0, 이력 참조 남음",
@@ -220,6 +241,41 @@ def s1_retire(d, root):
     c_mid = counts()
     check("S1n'' build 직전 중단 시점: 기획 승인 1회·디자인 패키지 패치 1건, 배치 패키지 승인 0건", c_mid["planning_approved"] == c_before["planning_approved"] + 1
           and c_mid["design_amd"] == 1 and c_mid["batch"] == {"B1": 0, "B2": 0}, c_mid)
+    # finalize 중 --reopen: build가 package_batch_changed로 멈춘 경우에만 허용(다른 중단은 finalize 재실행으로 이어 감)
+    code_x, rx = pc(d, "resume", "--id", "CP-001", "--reopen", "--reason", "x")
+    check("S1n3 finalize가 다른 이유로 멈춘 경우 --reopen 거부(invalid_transition), finalizing 유지",
+          code_x == 2 and rx["error"] == "invalid_transition" and cstate(d)["packages"]["CP-001"]["status"] == "finalizing", rx)
+    d2 = d.parent / (d.name + "-reopen-copy")
+    shutil.copytree(d, d2)
+    cs = cstate(d2)
+    cs["packages"]["CP-001"]["finalize"]["build"]["detail"] = {"ok": False, "error": "package_batch_changed", "message": "B1의 검증 기록이 최종 승인 묶음과 다릅니다"}
+    (d2 / ".ai-workflow/change.json").write_text(json.dumps(cs, ensure_ascii=False, indent=2))
+    code_y, ry = pc(d2, "resume", "--id", "CP-001", "--reopen", "--reason", "승인 뒤 배치 재검증")
+    pk2 = cstate(d2)["packages"]["CP-001"]
+    check("S1n4 build가 package_batch_changed로 멈춘 경우 --reopen 허용 → executing, 승인된 묶음은 final_history 보존, 끝난 기획·디자인 finalize 기록 유지",
+          code_y == 0 and pk2["status"] == "executing" and pk2["final"] is None and pk2["final_history"][-1].get("statement")
+          and pk2["finalize"]["planning"]["done"] and pk2["finalize"]["design"]["done"] and not pk2["finalize"]["build"]["done"], (ry, pk2.get("status")))
+    # 재제출: 디자인 finalize가 끝나 CR이 approved여도 인정. 계획은 사람용 문서만 다시 만들어졌고(이 패키지 최종 승인으로 계획 승인) JSON이 같을 때만 인정
+    code_s, rs = pc(d2, "submit-final", "--id", "CP-001")
+    pc(d2, "resume", "--id", "CP-001", "--reopen", "--reason", "재제출 테스트 0")
+    md = d2 / "docs/build/00-implementation-plan.md"
+    md.write_text(md.read_text() + "\n<!-- 다시 생성됨 -->\n")
+    pc(d2, "regression", "--id", "CP-001")
+    code_s2, rs2 = pc(d2, "submit-final", "--id", "CP-001")
+    bs = bstate(d2)
+    bs["plan"].setdefault("approved", {})["statement"] = "[CP-001 최종 통합 승인 (재개 테스트)] 승인"
+    (d2 / ".ai-workflow/build.json").write_text(json.dumps(bs, ensure_ascii=False, indent=2))
+    pj = d2 / "docs/build/implementation-plan.json"
+    code_s3, rs3 = pc(d2, "submit-final", "--id", "CP-001")
+    pc(d2, "resume", "--id", "CP-001", "--reopen", "--reason", "재제출 테스트 2")
+    pj.write_text(pj.read_text().rstrip() + "\n\n")
+    pc(d2, "regression", "--id", "CP-001")
+    code_s4, rs4 = pc(d2, "submit-final", "--id", "CP-001")
+    check("S1n5 재개 후 재제출: 디자인 CR approved(디자인 finalize 완료) 인정, 계획 문서만 재생성은 패키지 계획 승인이 있을 때만 인정, 계획 JSON이 바뀌면 거부",
+          code_s == 0 and code_s2 == 2 and "구현 계획이 snapshot-plan 이후 바뀌었습니다" in rs2.get("problems", [])
+          and code_s3 == 0 and code_s4 == 2 and "구현 계획이 snapshot-plan 이후 바뀌었습니다" in rs4.get("problems", []),
+          (rs.get("problems"), rs2.get("problems"), rs3.get("problems"), rs4.get("problems")))
+    shutil.rmtree(d2)
     code, out = pc(d, "resume", "--id", "CP-001")
     c_done = counts()
     code2, out2 = pc(d, "finalize", "--id", "CP-001")
