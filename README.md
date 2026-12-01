@@ -50,6 +50,8 @@ docs/policies/gitignore.recommended  제품 저장소 .gitignore에 덧붙이는
 docs/roadmap/m1-change-request-adoption.md  기존 프로젝트에 변경 요청 M1 적용·활성화·측정 어댑터 재확인·복원 절차
 docs/roadmap/change-package-adoption.md  기존 프로젝트에 변경 패키지(/product-change) 적용·SMAPSH 사본 리허설 결과·복원 절차
 docs/roadmap/followup-e3-evidence-retention.md  후속 과제(미구현): 승인 근거 E3 증거를 실행 이력 보관 한도(12건)와 분리 보존
+docs/roadmap/design-execution-path.md  디자인 실행 경로(Direct·Preview·Exploration) 분리 — 설계·구현 결과·남은 제약
+docs/roadmap/adaptive-scale.md  작업 규모(Light·Standard·Full)와 적응형 실행 계획 — 판단 기준·엔진 검증·재평가·남은 제약
 tests/scenarios.md         /product-start 테스트 시나리오와 실행 기록
 tests/init-scenarios.md    /product-init 테스트 시나리오와 실행 기록
 tests/product_init_test.py /product-init 스크립트 테스트(자체 완결형): python3 tests/product_init_test.py
@@ -65,6 +67,9 @@ tests/product_build_change_test.py /product-build ↔ 변경 요청 연동(패�
 tests/product_change_test.py /product-change 변경 패키지(P1–P5: 간접 영향·계약 승인·범위 승계·finalize 중단·재개·게이트·미커밋 보호·테스트 약화 차단) 테스트(pnpm·Chrome 필요)
 tests/product_change_rehearsal_test.py AC-164형 사례의 기존 경로 대 변경 패키지 경로 실측 비교(사용자 개입·단계 승인·바뀐 산출물·revision만 바뀐 문서)
 tests/product_change_stabilization_test.py 변경 패키지 실사용 안정화(범위 구분·공용 CSS/컴포넌트 영향·기술적 개정 승계·미커밋·이동·계획 기준 승계·차단 시나리오, 승인 2회) 테스트(pnpm·Chrome 필요)
+tests/product_change_design_path_test.py 디자인 실행 경로(Direct 제품 직접 반영·제품 화면 실측·시각 기준 전환·낡은 프리뷰 보호·경로 초과 차단, Preview·Exploration·하위 호환, 승인 2회) 테스트(pnpm·Chrome 필요)
+tests/product_change_scale_test.py 작업 규모·실행 계획(Light·Standard·Full 사례, 위험 Light, 백엔드, 규모 상향 승계·하향 차단, Direct 사용 불가 안내, 하위 호환) 테스트(pnpm·Chrome 필요)
+tests/product_build_verify_opt_test.py 검증 실행 최적화(증분 회귀·단계 공유·배치 범위 승인 유지·화면 단위 Brief·환경 실패 분리·중단 감지·runtime.toml·유예 표시·probe 분리·증거 정리) 테스트(pnpm·Chrome 필요)
 tests/product_change_cp002_replay_check.py 실제 CP-002 이력을 복제본에서 개선 전·후 엔진으로 재현·비교(원본은 읽기만, run_all 제외)
 tests/build-scenarios.md   /product-build 테스트 시나리오와 실행 기록
 tests/product_build_test.py /product-build 스크립트 테스트(자체 완결형, 가상 제품 2종)
@@ -273,13 +278,17 @@ docs/build/00-implementation-plan.md 계획 문서(스크립트 생성, 승인 �
 **언제 쓰는가**
 - 기획 변경(AC 폐기·수정·추가, 정책 변경)과 그에 따른 디자인·구현 변경.
 - 디자인만 바뀌는 범위 한정 변경(Type C: 버튼 위치·크기·스타일, 기능 유지 레이아웃, VD 변경 등). `product_design.py change plan`이 C로 판정하면 이 경로를 안내합니다. Design Direction·Preview 단계 재승인과 디자인 재탐색을 요구하지 않습니다.
+- **디자인 실행 경로**(계약 `design.path`, 변경 유형과 별개): 기존 디자인 시스템(승인 토큰·공통 컴포넌트·UI 패턴)으로 해결되는 변경(헤더 스타일 통일, 기존 카드 스타일 재사용, 아이콘 교체, 기존 토큰으로 색·여백 조정, 방향이 분명한 기능 추가)은 `direct` — 프리뷰 수정·빌드·실측과 디자인 탐색·이미지 생성 없이 필요한 문서만 고치고 제품 코드에 바로 반영해 **제품 화면을 실측**(브라우저 E2·토큰·공통 컴포넌트)합니다. 새 화면 구성·복잡한 상호작용·구현 전 시각 확인은 `preview`, 새 디자인 방향·시안 비교는 `exploration`(기존 경로). 적지 않으면 `preview`(기존 동작). Direct 공식화 후 그 화면의 시각 기준은 승인 문서 + 검증된 제품 구현이 되고(디자인 패치 체인의 `visual_basis`), 낡은 프리뷰는 시각 기준으로 쓸 수 없습니다(`preview_superseded`).
+- **작업 규모**(계약 `scale`: light·standard·full, 유형·디자인 경로·위험도와 별개): 요청 규모에 비례하는 실행 계획(필수·조건부·생략 근거·재사용·필수 검증)을 계약에 적고 엔진이 실제 작업과 대조합니다. Light는 기존 문서 부분 수정·기존 계획 재사용·새 문서·새 배치·탐색·프리뷰·이미지 생략이 기본이고, 생략하기로 한 작업을 하면 `scale_exceeded`(규모 상향은 승인 승계). 안전 하한선(범위·무결성·회귀·위험 검증·Direct 제품 실측·테스트 보호·finalize·승인 정책)은 규모와 무관합니다.
+- **검증 시점**: 작은 변경 직후에는 범위 검사(`check`)만, 통합 검증(`regression`)은 검증 요청·커밋/배포 준비·패키지 완료 때. 회귀는 증분(유효한 검증 재사용, `--force` 전체)이고, 같은 회귀 실행 안에서 `docs/build/runtime.toml [share]` 단계는 한 번만 실행해 배치에 공유합니다(배치별 AC·E3 판정은 따로). 실행 환경 실패(필수 서비스 미실행 등)는 상태를 바꾸지 않고, 미실행·유예 검증은 `gate`의 `deferred`로 보입니다.
 - 유형별 경로: A(구현 수정) → `/product-build` 회귀, B(경미한 패치) → `/product-design` 변경 요청(CR, 확인 1회), C → 변경 패키지, D(전역 토큰·공통 계약) → 변경 패키지(계약에 `tokens` 명시, 전체 화면·전체 배치 회귀), E(요구사항·흐름·권한) → 변경 패키지. D·E는 변경 패키지를 쓸 수 없을 때만(기능 미사용·디자인 v1 등) 기존 재검토 경로(`route.fallback`)를 씁니다.
 
 **계약 승인 후 사용자에게 다시 묻지 않는 것**(엔진이 결정적 규칙으로 판정)
 - 영향 분석이 찾은 배치의 회귀 검증(계약 밖 배치 포함, 공용 파일 변경으로 넓어진 회귀), 바꾸지 않을 영향 단위(계약 `review`), 승인 후 넓어진 영향(검토만, 변경 권한 아님).
 - 기술적 계약 개정: 회귀·검증·유지 항목 추가, 같은 의미의 ID 표기 정리, 같은 위험 태그의 다른 표기, 범위 축소. 엔진이 이전 승인을 승계합니다(`technical_carry`).
 - 같은 패키지가 만든 미커밋 파일, 패키지 진행 중 새로 만든 프리뷰 파일, 계획 파일이 바뀌지 않은 패키지의 계획 입력 기준 승계.
-- 다시 승인받는 것: 새 요구사항·정책 의미 변경·새 권한/데이터 접근·계약 밖 화면/디자인 의도·위험 증가·검증 완화·회귀 축소·테스트 삭제.
+- 디자인 실행 경로를 `direct → preview`로 바꾸는 것(같은 의도에 프리뷰 확인 추가), 낡은 프리뷰를 최신 기준으로 다시 맞추는 선언(`design.preview_resync`).
+- 다시 승인받는 것: 새 요구사항·정책 의미 변경·새 권한/데이터 접근·계약 밖 화면/디자인 의도·위험 증가·검증 완화·회귀 축소·테스트 삭제·프리뷰 검증을 빼는 경로 변경(`preview → direct`)·새 디자인 방향(`→ exploration`).
 
 자세한 규칙: `skills/product-change/reference/change-package.md`, 기존 프로젝트 적용: `docs/roadmap/change-package-adoption.md`.
 

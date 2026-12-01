@@ -183,9 +183,125 @@ def parse_report(path: Path, fmt: str, style: str) -> list[dict]:
     return list(merged.values())
 
 
+# ---------------------------------------------------------------- 실행 환경 설정(승인된 구현 계획과 분리)
+RUNTIME_REL = "docs/build/runtime.toml"
+BLOBS_REL = f"{EVIDENCE_REL}/blobs"
+SHARE_REL = f"{EVIDENCE_REL}/shared"
+ENV_FAIL_CODES = (126, 127)  # 실행 파일 없음·실행 권한 없음: 제품 검증 실패가 아니라 실행 환경 실패
+_ENV_KEY = re.compile(r"^[A-Z][A-Z0-9_]{0,63}$")
+
+
+def runtime_config(project: Path) -> dict:
+    """docs/build/runtime.toml(선택): 제품 요구사항과 무관한 실행 환경 설정. 계획 승인 해시 대상이 아니므로 바꿔도 계획이 무효가 되지 않습니다.
+    [env] 워커 수·병렬도 등 검증 명령에 넘길 환경 변수(문자열, PB_* 금지) · [share] steps = 회귀 실행 안에서 결과를 배치 간 공유해도 안전한 단계
+    (배치에 따라 결과가 달라지지 않는 명령, 예: 전체 단위 테스트) · [services.<requires 이름>] check = 사전 상태 확인 명령(예: DB 접속 확인)
+    · [concurrency] machine_lock = 머신 단위 무거운 검증 직렬화(기본 꺼짐), wait_seconds. 형식 오류는 errors로 돌려줍니다(호출자가 차단)."""
+    import tomllib
+    p = project / RUNTIME_REL
+    out = {"env": {}, "share": [], "services": {}, "machine_lock": False, "wait_seconds": 1800, "errors": [], "present": p.is_file()}
+    if not p.is_file():
+        return out
+    try:
+        raw = tomllib.loads(p.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as e:
+        out["errors"].append(f"{RUNTIME_REL}를 읽을 수 없습니다: {e}")
+        return out
+    for k, v in (raw.get("env") or {}).items():
+        if not _ENV_KEY.match(str(k)) or str(k).startswith("PB_") or not isinstance(v, (str, int)):
+            out["errors"].append(f"[env] {k}: 대문자 환경 변수 이름(PB_* 제외)과 문자열·정수 값만 허용합니다")
+        else:
+            out["env"][str(k)] = str(v)
+    sh = (raw.get("share") or {}).get("steps") or []
+    out["share"] = [str(x) for x in sh] if isinstance(sh, list) else []
+    for name, sv in (raw.get("services") or {}).items():
+        if isinstance(sv, dict) and isinstance(sv.get("check"), str) and sv["check"].strip():
+            out["services"][str(name)] = {"check": sv["check"], "timeout": int(sv.get("timeout") or 20)}
+        else:
+            out["errors"].append(f"[services.{name}] check 명령(문자열)이 필요합니다")
+    cc = raw.get("concurrency") or {}
+    out["machine_lock"] = bool(cc.get("machine_lock"))
+    out["wait_seconds"] = int(cc.get("wait_seconds") or 1800)
+    return out
+
+
+def _machine_lock(rt: dict):
+    """머신 단위 무거운 검증 직렬화(opt-in). OS 파일 잠금이라 프로세스가 죽으면 자동으로 풀립니다(재부팅·중단 뒤 남는 잠금 없음)."""
+    if not rt.get("machine_lock"):
+        return None
+    import fcntl
+    from pb_temp import default_root
+    root, _ = default_root()
+    root.mkdir(parents=True, exist_ok=True)
+    f = open(root / "ai-workflow-verify.lock", "a+")
+    deadline = time.time() + rt.get("wait_seconds", 1800)
+    while True:
+        try:
+            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return f
+        except BlockingIOError:
+            if time.time() > deadline:
+                f.close()
+                raise TimeoutError("다른 무거운 검증이 머신 잠금을 오래 쥐고 있습니다")
+            time.sleep(2)
+
+
+def _progress(run_dir: Path, info: dict | None) -> None:
+    """진행 표시(RUNNING.json): 실행 중 배치·단계·시작 시각·pid. 끝나면 지웁니다. 남아 있는데 pid가 없으면 중단된 실행입니다."""
+    p = run_dir / "RUNNING.json"
+    if info is None:
+        p.unlink(missing_ok=True)
+    else:
+        p.write_text(json.dumps(info, ensure_ascii=False), encoding="utf-8")
+
+
+def _pid_alive(pid) -> bool:
+    try:
+        os.kill(int(pid), 0)
+        return True
+    except (OSError, ValueError, TypeError):
+        return False
+
+
+def running_runs(project: Path) -> list[dict]:
+    """실행 중·중단된 검증 실행(읽기 전용). 중단(interrupted): 진행 표시가 남았는데 그 프로세스가 없음 → 결과를 증거로 쓰지 않고 상태도 바꾸지 않은 실행."""
+    out = []
+    for p in sorted((project / EVIDENCE_REL).glob("*/runs/*/RUNNING.json")):
+        try:
+            info = json.loads(p.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            info = {}
+        alive = _pid_alive(info.get("pid"))
+        el = round(time.time() - float(info.get("started_ts") or time.time()))
+        out.append({"run_dir": str(p.parent.relative_to(project)), "batch": info.get("batch"), "state": "running" if alive else "interrupted",
+                    "step": info.get("step"), "index": info.get("index"), "total": info.get("total"), "elapsed_seconds": el,
+                    "started": info.get("started")})
+    return out
+
+
+def mark_interrupted(project: Path, batch: str | None = None) -> list[str]:
+    """중단된 실행의 진행 표시를 INTERRUPTED.json으로 바꿉니다(상태·증거 기록은 건드리지 않음, 자동 재실행 없음)."""
+    done = []
+    for r in running_runs(project):
+        if r["state"] == "interrupted" and (batch is None or r["batch"] == batch):
+            d = project / r["run_dir"]
+            (d / "RUNNING.json").rename(d / "INTERRUPTED.json")
+            done.append(r["run_dir"])
+    return done
+
+
+def _share_key(s: dict, rt: dict, available: set[str], tree: str, deps: dict) -> str:
+    """결과 공유 키: 명령·작업 폴더·리포트 설정·필요 환경·실행 환경 변수·코드/테스트 트리·의존성. 하나라도 다르면 공유하지 않습니다."""
+    return digest({"run": s.get("run"), "cwd": s.get("cwd", "."), "report": s.get("report"), "stage": s.get("stage"),
+                   "requires": sorted(set(s.get("requires") or []) & available), "env": rt.get("env"), "tree": tree, "deps": deps})
+
+
 # ---------------------------------------------------------------- 실행
-def run_steps(project: Path, prof: dict, batch: str, steps: list[dict], available: set[str], timeout_default: int) -> dict:
-    """검증 단계들을 실행하고 리포트를 수집합니다. 코드 트리가 실행 중 바뀌면 그 실행은 무효."""
+def run_steps(project: Path, prof: dict, batch: str, steps: list[dict], available: set[str], timeout_default: int,
+              share_dir: str | None = None) -> dict:
+    """검증 단계들을 실행하고 리포트를 수집합니다. 코드 트리가 실행 중 바뀌면 그 실행은 무효.
+    share_dir(같은 회귀 실행 안): runtime.toml [share]에 적은 단계는 코드·테스트·설정·의존성·환경이 같으면 한 번만 실행하고 결과를 배치에 공유합니다.
+    배치별 AC·E3·UI 판정은 공유된 결과로 각 배치가 따로 합니다. 실행 환경 실패(명령 없음·사전 서비스 확인 실패)는 env_failed로 따로 표시합니다."""
+    rt = runtime_config(project)
     run_id = time.strftime("%Y%m%d-%H%M%S") + "-" + uuid.uuid4().hex[:6]
     run_dir_rel = f"{EVIDENCE_REL}/{batch}/runs/{run_id}"
     run_dir = project / run_dir_rel
@@ -193,19 +309,53 @@ def run_steps(project: Path, prof: dict, batch: str, steps: list[dict], availabl
     files = code_files(project, prof)
     before = tree_hash(project, files)
     code_only = tree_hash(project, [f for f in files if not is_test_path(f)])
+    deps0 = deps_tree(project, prof)
     style = (prof["verify"].get("tag_style") or "bracket")
     results = []
-    for s in steps:
+    lockf = _machine_lock(rt)
+    svc_checked: dict[str, str | None] = {}
+    started = time.time()
+    shared_new: dict[str, dict] = {}
+    for i, s in enumerate(steps):
+        _progress(run_dir, {"pid": os.getpid(), "batch": batch, "run_id": run_id, "step": s["name"], "index": i + 1, "total": len(steps),
+                            "started": now(), "started_ts": started})
         rec = {"name": s["name"], "stage": s.get("stage", "other"), "optional": bool(s.get("optional")), "report": None}
         missing = [r for r in s.get("requires", []) if r not in available]
         if missing:
             rec.update(status="not_run", reason=f"필요한 환경 없음: {', '.join(missing)}")
             results.append(rec)
             continue
+        bad_svc = None
+        for r in s.get("requires", []):  # 필수 서비스 사전 확인(예: DB가 실제로 떠 있는지): 실패는 제품 실패가 아니라 환경 실패
+            if r in rt["services"]:
+                if r not in svc_checked:
+                    try:
+                        cp = subprocess.run(rt["services"][r]["check"], shell=True, cwd=project, capture_output=True, text=True,
+                                            timeout=rt["services"][r]["timeout"], env=dict(os.environ, **rt["env"]))
+                        svc_checked[r] = None if cp.returncode == 0 else (cp.stdout + cp.stderr).strip()[-300:] or f"exit {cp.returncode}"
+                    except subprocess.TimeoutExpired:
+                        svc_checked[r] = "사전 확인 시간 초과"
+                if svc_checked[r] is not None:
+                    bad_svc = f"필수 서비스 {r} 사전 확인 실패: {svc_checked[r]}"
+                    break
+        if bad_svc:
+            rec.update(status="env_failed", reason=bad_svc)
+            results.append(rec)
+            continue
+        key = _share_key(s, rt, available, before, deps0) if share_dir and s["name"] in rt["share"] else None
+        if key and (project / share_dir / f"{key}.json").is_file():
+            try:
+                prev = json.loads((project / share_dir / f"{key}.json").read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                prev = None
+            if prev and prev.get("tree") == before and prev.get("rec", {}).get("status") in ("passed", "failed"):
+                rec = dict(prev["rec"], shared_from={"run_id": prev["run_id"], "batch": prev["batch"], "key": key[:16]})
+                results.append(rec)
+                continue
         rep = s.get("report") or {}
         fixed = rep.get("path")
         pre = sha_file(project / fixed) if fixed else None
-        env = dict(os.environ, PB_REPORT_DIR=str(run_dir / "reports"), PB_RUN_ID=run_id, PB_BATCH=batch)
+        env = dict(os.environ, **rt["env"], PB_REPORT_DIR=str(run_dir / "reports"), PB_RUN_ID=run_id, PB_BATCH=batch)
         t0 = time.time()
         try:
             p = subprocess.run(s["run"], shell=True, cwd=project / s.get("cwd", "."), capture_output=True, text=True,
@@ -218,6 +368,10 @@ def run_steps(project: Path, prof: dict, batch: str, steps: list[dict], availabl
         rec.update(exit=code, seconds=round(time.time() - t0, 1), log=log_rel, tail="\n".join(str(out).splitlines()[-30:]))
         if code == 124:
             rec.update(status="timeout")
+            results.append(rec)
+            continue
+        if code in ENV_FAIL_CODES and not (rep and ((run_dir / "reports" / rep["file"]).is_file() if rep.get("file") else False)):
+            rec.update(status="env_failed", reason=f"검증 명령을 실행할 수 없습니다(exit {code}: 명령 없음·권한 없음) — 제품 검증 실패가 아님")
             results.append(rec)
             continue
         if rep:
@@ -273,7 +427,8 @@ def run_steps(project: Path, prof: dict, batch: str, steps: list[dict], availabl
                     c["file"] = c.get("file") if c.get("file") and (project / c["file"]).is_file() else None
                 c["test_sha"] = sha_file(project / c["file"]) if c.get("file") else None
                 if c.get("file") and c["acs"]:  # 태그 테스트 파일 사본(실패→통과 사이 테스트가 바뀌었는지 판정)
-                    cp_rel = f"{run_dir_rel}/testfiles/{c['file']}"
+                    # 내용 주소 저장: 같은 내용의 사본은 실행·배치가 달라도 한 번만 저장(중복 저장 제거, 경로 자체가 내용 해시)
+                    cp_rel = f"{BLOBS_REL}/{c['test_sha']}{Path(c['file']).suffix}"
                     if not (project / cp_rel).exists():
                         write_owned(project, cp_rel, (project / c["file"]).read_text(encoding="utf-8", errors="replace"))
                     c["test_copy"] = cp_rel
@@ -294,12 +449,24 @@ def run_steps(project: Path, prof: dict, batch: str, steps: list[dict], availabl
         else:
             rec["status"] = "passed" if code == 0 else "failed"
         results.append(rec)
+        if key:
+            shared_new[key] = rec
+    _progress(run_dir, None)
+    if lockf is not None:
+        lockf.close()
     after = tree_hash(project, code_files(project, prof))
     run = {"run_id": run_id, "batch": batch, "at": now(), "tree_before": before, "tree_after": after, "code_only_tree": code_only,
            "deps_tree": deps_tree(project, prof),
            "valid": before == after, "steps": results, "dir": run_dir_rel}
     if before != after:
         run["invalid_reason"] = "실행 중 코드가 바뀌었습니다(결과를 증거로 쓰지 않음)"
+    if rt["env"]:
+        run["runtime_env"] = rt["env"]
+    if before == after and share_dir:  # 유효한 실행의 공유 단계 결과만 같은 회귀 실행의 다른 배치에 공유
+        for key, rec in shared_new.items():
+            if rec.get("status") in ("passed", "failed"):
+                write_owned(project, f"{share_dir}/{key}.json", json.dumps({"tree": before, "run_id": run_id, "batch": batch, "rec": rec},
+                                                                          ensure_ascii=False) + "\n")
     body = {k: v for k, v in run.items()}
     body["digest"] = digest({k: v for k, v in body.items() if k != "digest"})
     write_owned(project, f"{run_dir_rel}/run.json", json.dumps(body, ensure_ascii=False, indent=2) + "\n")
@@ -361,10 +528,21 @@ def test_weakened_or_changed(project: Path | None, red: dict, current: dict) -> 
     except OSError:
         return True
     fn = current.get("func")
-    if fn:  # 그 테스트 함수 블록만 비교(Python def). 찾지 못하면 파일 전체 비교(보수적)
+    is_js = str(current.get("file") or "").endswith(JS_TEST_EXT)
+    title = case_title(current.get("case") or "") if is_js else None
+    whole_old, whole_new = old, new
+    if fn and not is_js:  # 그 테스트 함수 블록만 비교(Python def). 찾지 못하면 파일 전체 비교(보수적)
         ob, nb = _py_block(old, fn), _py_block(new, fn)
         if ob is not None and nb is not None:
             old, new = ob, nb
+    elif title:  # (CP-003) JS·TS: 그 it()/test() 블록만 비교. 제목이 한 번만 나오는 블록을 찾지 못하면 파일 전체 비교(보수적)
+        ob, nb = _js_block(old, title), _js_block(new, title)
+        if ob is not None and nb is not None:
+            old, new = ob, nb
+            # 블록 밖 약화(describe.skip 등)는 파일 전체에서 계속 검사
+            for line in difflib.unified_diff(whole_old, whole_new, lineterm="", n=0):
+                if line.startswith("+") and not line.startswith("+++") and WEAKEN_RE.search(line):
+                    return True
     for line in difflib.unified_diff(old, new, lineterm="", n=0):
         if line.startswith(("---", "+++", "@@")):
             continue
@@ -373,6 +551,39 @@ def test_weakened_or_changed(project: Path | None, red: dict, current: dict) -> 
         if line.startswith("+") and WEAKEN_RE.search(line):
             return True
     return False
+
+
+JS_TEST_EXT = (".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs")
+_JS_TEST_START = re.compile(r"^(\s*)(?:it|test)(?:\.\w+)*\s*\(\s*(['\"`])")
+
+
+def case_title(case_id: str) -> str | None:
+    """JS·TS 테스트 사례 ID('파일::describe > 제목')의 테스트 제목(마지막 ' > ' 뒤)."""
+    if "::" not in case_id:
+        return None
+    return case_id.split("::", 1)[1].split(" > ")[-1].strip() or None
+
+
+def _js_block(lines: list[str], title: str) -> list[str] | None:
+    """제목이 정확히 같은 it()/test() 블록(시작 줄부터 같은 들여쓰기의 닫는 줄까지). 0개·여러 개·닫는 줄 없음이면 None(보수적)."""
+    hits = []
+    for i, ln in enumerate(lines):
+        m = _JS_TEST_START.match(ln)
+        if not m:
+            continue
+        q, rest = m.group(2), ln[m.end():]
+        lit, sep, _ = rest.partition(q)
+        if sep and "\\" not in lit and "${" not in lit and lit == title:
+            hits.append((i, len(m.group(1))))
+    if len(hits) != 1:
+        return None
+    i, ind = hits[0]
+    out = [lines[i]]
+    for nx in lines[i + 1:]:
+        out.append(nx)
+        if nx.strip() and len(nx) - len(nx.lstrip()) == ind and nx.lstrip().startswith(("})", ")")):
+            return out
+    return None
 
 
 def _py_block(lines: list[str], fn: str) -> list[str] | None:
@@ -513,7 +724,7 @@ def evaluate(acs: list[str], targets: dict, run: dict, hist: dict, mentioned: se
                 recs = [r for r in case_records(hist.get(c["id"], {})) if r.get("run") != run["run_id"]]  # 일반 이력 + 고정 증거(이번 실행 제외)
                 kind, why, red = classify_e3_record(recs,
                                                     {"status": c["status"], "code": cur_code, "test_sha": c.get("test_sha"), "file": c.get("file"),
-                                                     "func": case_func(c["id"])},
+                                                     "func": case_func(c["id"]), "case": c["id"]},
                                                     run["batch"], project)
                 if kind:
                     types.append({"case": c["id"], "type": kind, "why": why, "red_run": (red or {}).get("run"),

@@ -90,6 +90,44 @@ evx = V.evaluate(["AC-003"], {"AC-003": "E3"}, rx, h3, set(), "x")
 h3["c3"]["records"] = [r for r in h3["c3"]["records"] if r["run"] != "x1"]
 check("사라진 기록은 고정하지 않음", V.pin_evidence(h3, evx, rx, "2") == [] and not h3["c3"].get("pinned"))
 
+# 7) (CP-003) JS·TS 테스트는 그 it()/test() 블록만 비교: 같은 파일의 다른 테스트 수정은 E3를 무효로 만들지 않음
+import tempfile  # noqa: E402
+
+JS_OLD = """import { describe, expect, it } from 'vitest'
+
+describe('page', () => {
+  it('[AC-001] shows the count', async () => {
+    expect(count()).toBe(2)
+  })
+
+  it('profile card opens the sheet', async () => {
+    const card = find('프로필 수정')
+    expect(card).toBeTruthy()
+  })
+})
+"""
+with tempfile.TemporaryDirectory() as tmp:
+    proj = Path(tmp)
+    (proj / "red.tsx").write_text(JS_OLD)
+    red = {"test_sha": "old", "test_copy": "red.tsx", "status": "failed", "code": "C0", "valid": True, "run": "r1", "batch": "B1"}
+    case = "src/page.test.tsx::page > [AC-001] shows the count"
+
+    def changed(new_text: str, case_id: str = case) -> bool:
+        (proj / "cur.tsx").write_text(new_text)
+        return V.test_weakened_or_changed(proj, red, {"test_sha": "new", "file": "cur.tsx", "func": V.case_func(case_id), "case": case_id})
+
+    other_edit = JS_OLD.replace("const card = find('프로필 수정')", "const card = find(/프로필 수정$/)")
+    check("JS 블록 비교: 같은 파일의 다른 테스트만 바뀌면 그 테스트는 그대로", changed(other_edit) is False)
+    check("JS 블록 비교: 대상 테스트의 기존 줄이 바뀌면 바뀐 것", changed(JS_OLD.replace("toBe(2)", "toBe(3)")) is True)
+    check("JS 블록 비교: 대상 테스트에 줄만 추가하면 그대로", changed(JS_OLD.replace("    expect(count()).toBe(2)\n", "    expect(count()).toBe(2)\n    expect(more()).toBe(true)\n")) is False)
+    check("JS 블록 비교: 블록 밖 약화(describe.skip) 추가는 바뀐 것", changed(other_edit.replace("describe('page'", "describe.skip('page'")) is True)
+    dup = other_edit.replace("  it('profile card opens the sheet'", "  it('[AC-001] shows the count'")
+    check("JS 블록 비교: 같은 제목이 둘이면 파일 전체 비교(보수적)", changed(dup) is True)
+    (proj / "cur.tsx").write_text(other_edit)
+    kind, _, _ = V.classify_e3_record([red], {"status": "passed", "code": "C1", "test_sha": "new", "file": "cur.tsx",
+                                              "func": V.case_func(case), "case": case}, "B1", proj)
+    check("JS 블록 비교: 다른 테스트만 바뀐 실패→수정→통과는 fix(E3)", kind == "fix")
+
 ok = sum(1 for _, x in results if x)
 print(f"\n{ok}/{len(results)} passed")
 sys.exit(0 if ok == len(results) else 1)

@@ -148,8 +148,30 @@ def s1_retire(d, root):
     orig = p.read_text()
     p.write_text(orig + "\n// 늦은 수정\n")
     code, out = pc(d, "approve-final", "--id", "CP-001", "--note", "최종 승인합니다")
-    check("S1k 최종 승인 직전 산출물 변경 → approve-final 거부(changed_since_final_submit)", code == 2 and out["error"] == "changed_since_final_submit", out)
+    check("S1k 최종 승인 직전 산출물 변경 → approve-final 거부(changed_since_final_submit), 복구 경로 안내(되돌림 또는 resume --reopen)",
+          code == 2 and out["error"] == "changed_since_final_submit" and "--reopen" in out.get("hint", ""), out)
+    # 최종 승인 거부 후 복구: 공식 전이(resume --reopen)로 실행 상태 → 필요한 검증 → 다시 submit-final(이력 보존, 유효한 검증 유지)
+    old_digest = cstate(d)["packages"]["CP-001"]["final"]["digest"]
+    runs_before = {k: bstate(d)["batches"][k]["verification"]["run_id"] for k in ("B1", "B2")}
+    code_n, rn = pc(d, "resume", "--id", "CP-001", "--reopen")
+    code, ro = pc(d, "resume", "--id", "CP-001", "--reopen", "--reason", "제출 이후 프리뷰 수정 반영")
+    pk = cstate(d)["packages"]["CP-001"]
+    check("S1k2 resume --reopen(사유 필수): 최종 승인 대기 → executing, 제출 묶음은 final_history에 보존(승인 기록 아님)",
+          code_n == 2 and rn["error"] == "reason_required" and code == 0 and pk["status"] == "executing" and pk["final"] is None
+          and pk["final_history"][-1]["digest"] == old_digest and pk["final_history"][-1]["statement"] is None
+          and any(h["event"] == "final_reopened" for h in pk["history"]), (ro, pk.get("status")))
+    code_a, ra = pc(d, "approve-final", "--id", "CP-001", "--note", "최종 승인합니다")
+    code_r2, rr = pc(d, "resume", "--id", "CP-001", "--reopen", "--reason", "x")
+    code, sf2 = pc(d, "submit-final", "--id", "CP-001")
+    check("S1k3 실행 상태에서는 approve-final·reopen 불가, 늦은 변경이 남아 있으면 다시 submit-final 시 필요한 검증을 요구(승인 우회 없음)",
+          code_a == 2 and ra["error"] == "invalid_transition" and code_r2 == 2 and rr["error"] == "invalid_transition"
+          and code == 2 and sf2["error"] == "final_not_ready", (ra, rr, sf2))
     p.write_text(orig)
+    code, sf3 = pc(d, "submit-final", "--id", "CP-001")
+    check("S1k4 변경을 정리하고 다시 submit-final → 같은 묶음 digest, 기존 유효한 배치 검증은 다시 실행·무효화되지 않음",
+          code == 0 and sf3["digest"] == old_digest and cstate(d)["packages"]["CP-001"]["status"] == "awaiting_final_approval"
+          and {k: bstate(d)["batches"][k]["verification"]["run_id"] for k in ("B1", "B2")} == runs_before
+          and len(cstate(d)["packages"]["CP-001"]["final_history"]) == 1, sf3)
     code, out = pc(d, "approve-final", "--id", "CP-001", "--note", "이 변경 계약대로 진행해(1차 승인 시뮬레이션)")
     check("S1l 1차 계약 승인 문장을 최종 승인으로 재사용 → approval_reused", code == 2 and out["error"] == "approval_reused", out)
     def counts():

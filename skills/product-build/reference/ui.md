@@ -76,6 +76,7 @@
 
 1. `ui-brief --batch Bxx`(승인된 계획, 디자인 L2·L3, 입력 변경 없음): 배치 화면의 02 블록(목적·역할·플랫폼·경로·상태 표·행동·입력·정보·컴포넌트), 05의 AC→상태, 04 CMP 필드, 07의 **승인된** VD, 승인 토큰, 대응표, 배치 작업·선행 배치의 API 작업, 계약 파일, test_plan을 묶습니다. Must 화면의 정의된 상태는 `required: true`입니다.
    - `layout`: 02 각 화면의 `### 레이아웃…` 절 원문(코드 펜스 그림 포함, HTML 주석 제외, 없는 화면은 `missing`), 04 `## …공통 패턴` 절 원문, 승인 토큰 중 이름 첫 부분이 간격(space·gap·padding·margin…)·글자(font·line·letter…)·브레이크포인트(breakpoint·bp·screen…)인 토큰(승인값 그대로). 엔진은 해석·보완하지 않습니다. 원문에 없는 레이아웃 규칙은 만들지 않고 필요하면 원장에 올립니다.
+   - 원천 해시(`sources`, `sources_scope: screen-v1`): 02는 이 배치 화면(소유·touches) 블록만, 05는 이 화면·배치 AC를 적은 줄만, 구현 계획은 이 배치와 선행 배치 정의만 해시합니다(04·07·대응표·테마는 파일 전체). 다른 화면·배치 문서만 바뀌면 이 배치 Brief·UI Plan 검증이 낡지 않습니다. 이전 엔진의 Brief(`sources_scope` 없음)는 같은 방식(파일 전체 해시)으로 계산해 낡게 만들지 않고, `ui-brief`는 내용이 그대로면 이전 형식을 유지합니다.
    - `layout`은 Brief `digest`에서 제외합니다(02·04 파일 해시가 `sources`에 있어 원문이 바뀌면 digest가 바뀜). 자체 무결성은 `layout.digest`로 확인하며, `layout`이 없는 이전 Brief도 그대로 인정합니다.
 2. UI Plan이 없으면 결과의 `skeleton`을 `.ai-workflow/build/ui/Bxx/plan.json`으로 저장해 채웁니다.
 
@@ -225,6 +226,7 @@ approve batch --batch Bxx --review <review_id> --by "<승인 주체>" --note "<�
 ```
 - 사용자가 화면을 직접 검토한 뒤에만 기록합니다(Claude가 대신 승인하지 않음). 차단 항목이 있거나 `review_id`가 지금 묶음과 다르면 거부합니다.
 - 승인 기록: 시각, 승인 주체, 문장, 검토 묶음 ID, 코드 버전(HEAD·코드 트리·배치 범위 해시), UI 증거 digest, UI Brief digest, UI Plan 해시, 토큰 기준.
+- 승인 기록에는 배치 범위 UI 증거 digest(`evidence_digest_scoped`: 상태·브라우저·토큰 판정 + 배치 범위 코드 트리)도 남깁니다. 다른 배치 코드만 바뀐 재검증(회귀)에서 이 값이 같으면 승인을 유지합니다(전체 코드 트리 digest가 달라도). 이 값이 없는 이전 승인은 기존 규칙 그대로입니다.
 - 승인 뒤 범위 코드·UI Plan·화면 입력·토큰(예외·출력 파일)·수동 증거가 바뀌면 `check`가 stale로 기록하고 승인은 무효 표시합니다(기록은 남음). 같은 코드·같은 UI 증거로 재검증하면 승인이 유지되고, 증거가 달라지면(예: browser_pending) 다시 승인받습니다.
 - 비UI 배치의 최종 승인은 M2 그대로입니다.
 
@@ -246,6 +248,11 @@ ui-feedback resolve --batch Bxx --id FB-001 --note "<확인 문장>"  |  --withd
 
 - 승인된 배치에 수정 요청이 들어오면 승인은 무효 표시되고 배치는 `verified`로 돌아갑니다. 열린 요청이 있으면 승인할 수 없습니다.
 - 해결 조건: `code_fix`는 요청 뒤 배치 코드가 바뀌고 다시 검증되어야 합니다. `design_change`는 재승인 단계의 승인 revision이 바뀌어야 합니다. 거둘 때는 `--withdraw`(사유·문장). 모든 이력은 남습니다.
+
+### 시각 기준(`visual_basis`)과 Direct 디자인 경로
+- 변경 패키지(`/product-change`)의 디자인 실행 경로가 `direct`이면 디자인은 프리뷰 없이 제품 코드에 바로 반영하고, 화면 검증은 이 문서의 UI 검증(상태 증거·브라우저 결과·토큰·공통 컴포넌트)이 맡습니다. 재작업 배치와 회귀는 `--available browser`로 실행합니다. 최종 묶음은 계약 화면마다 이 패키지 기준 검증의 브라우저 단계 통과(`passed`)와 브라우저로 통과한 상태 증거(E2)를 요구합니다(`browser_pending`·미설정·실패는 통과 아님).
+- UI Brief의 `visual_basis`(그런 화면이 있을 때만): 화면별 `source: product`(Direct 공식화 — 패키지·패치·배치·실행·상태) 또는 `product_pending`(진행 중 Direct 패키지). Brief digest에서는 빼므로(공식화로 이미 검증된 Brief·UI Plan이 낡지 않음) 매번 지금 값으로 다시 계산합니다.
+- UI Plan이 이 화면의 프리뷰를 `visual_ref`로 쓰면 `ui-plan-validate`가 `preview_superseded`로 거부합니다. 시각 기준이 다시 프리뷰가 되는 것은 `design.preview_resync` 패키지가 공식화된 뒤뿐입니다.
 
 ## 8. 아직 하지 않는 것(M3.6 이후)
 

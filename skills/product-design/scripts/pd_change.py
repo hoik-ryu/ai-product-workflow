@@ -161,6 +161,31 @@ def effective_record(st: dict, stage: str, eff: dict | None = None) -> dict | No
     return eff["records"].get(stage)
 
 
+def visual_basis(st: dict) -> dict[str, dict]:
+    """화면·상태별 현재 유효한 시각 기준(공식 디자인 기준 중 '보이는 모습'의 출처).
+    기본은 승인된 Preview(항목 없음 = preview). Direct 변경 패키지가 공식화되면 그 패치(amendment)의 `visual_basis`가
+    화면(SCR-001)·상태(SCR-001-ST2) 단위로 `source: product`(승인 디자인 문서 + 검증된 제품 구현)를 기록하고, 이후 Preview 경로
+    패키지가 그 화면의 프리뷰를 최신 제품 기준으로 다시 맞추면(`design.preview_resync`) `source: preview`로 돌아갑니다.
+    체인(digest로 이어진 승인 패치)에서만 계산하므로 승인 근거와 전환 이력이 함께 보존됩니다. 체인이 깨지면 빈 결과(호출자가 체인 오류로 차단)."""
+    if chain_errors(st):
+        return {}
+    out: dict[str, dict] = {}
+    for a in ((st.get("changes") or {}).get("chain") or []):
+        for target, rec in sorted((a.get("visual_basis") or {}).items()):
+            scr = target.split("-ST")[0]
+            if (rec or {}).get("source") == "preview":
+                for k in [k for k in out if k == target or (target == scr and k.split("-ST")[0] == scr)]:
+                    out.pop(k)
+                continue
+            out[target] = dict(rec, amendment=a.get("id"), at=a.get("at"))
+    return out
+
+
+def basis_for_screen(vb: dict, sid: str) -> list[dict]:
+    """한 화면에 걸린 제품 시각 기준 항목(화면 단위·상태 단위)."""
+    return [dict(v, target=k) for k, v in sorted(vb.items()) if k.split("-ST")[0] == sid]
+
+
 # ================================================================ 산출물 스냅샷·파일 차이
 def load_registry(project: Path, st: dict) -> dict:
     p = project / registry_rel(st)
@@ -704,6 +729,7 @@ def plan(project: Path, st: dict, req_items: list, base_files: dict | None, base
            "items": items, "diff": diff["items"], "changed_files": diff["files"], "outside_artifacts": diff["outside"],
            "successors": succ, "scope": sc, "notes": notes}
     out["route"] = route(minimum, sc)
+    out["route"]["scale"] = recommend_scale(minimum, sc)
     out["required"] = required(minimum, sc, diff)
     return out
 
@@ -948,6 +974,48 @@ def impact_scope(project: Path, st: dict, items: list, diff: dict, succ: dict, s
             "files": sorted(diff.get("files") or [])}
 
 
+DESIGN_PATH_REQUIRED = {
+    "direct": {"skips": ["design-preview 수정·빌드·실측", "디자인 탐색·이미지 생성·시안 비교"],
+               "keeps": ["필요한 디자인 문서(SCR·VD) 수정과 정합성", "제품 화면 실측(영향 화면·상태 브라우저 E2, 뷰포트·접근성·콘솔·핵심 상호작용)",
+                         "토큰 일치(token-check)·직접 값 감사·공통 컴포넌트 재사용(ui-map)", "계약 범위 검사", "영향 배치 회귀", "승인·해시 무결성"],
+               "exceeded_when": ["전역 토큰·테마 변경", "새 공통 컴포넌트·새 화면", "자산(이미지) 추가·교체", "design-preview 수정",
+                                 "제품 화면에서 실측할 수 없는 화면(브라우저 검증 단계 없음·구현 배치 없음)"]},
+    "preview": {"skips": [], "keeps": ["프리뷰 빌드·영향 화면 실측(change verify)", "계약 범위 검사", "영향 배치 회귀"]},
+    "exploration": {"skips": [], "keeps": ["디자인 탐색(/product-design explore) 후 preview 경로 검증 전부"]},
+}
+
+
+def recommend_design_path(t: str, sc: dict) -> dict | None:
+    """변경 유형과 별개인 디자인 실행 경로 추천(읽기 전용). 최종 판단은 계약(design.path)에 적고 /product-change가 적합성을 다시 검사합니다.
+    새 디자인 방향·시안 비교가 필요한지는 요청 내용으로 AI가 판단합니다(exploration). 엔진은 direct를 막는 사실만 봅니다."""
+    if t not in ("C", "D", "E"):
+        return None
+    blockers = []
+    if sc.get("tokens"):
+        blockers.append("토큰·테마(전역 디자인 계약) 변경")
+    if sc.get("assets"):
+        blockers.append("자산(이미지) 추가·교체")
+    rec = "preview" if blockers else "direct"
+    return {"recommended": rec, "options": ["direct", "preview", "exploration"], "direct_blockers": blockers,
+            "note": ("기존 디자인 시스템(승인 토큰·공통 컴포넌트·UI 패턴)으로 구현할 수 있으면 direct(프리뷰 없이 제품 코드에 반영, 제품 화면 실측). "
+                     "새 화면 구성·복잡한 상호작용·구현 전 시각 확인이 필요하면 preview, 새 디자인 방향·시안 비교가 필요하면 exploration. "
+                     "사용자가 프리뷰·이미지 생성을 원하지 않으면 그 의사를 반영하되, direct가 막히는 사실이 있으면 계약 전에 설명합니다.")}
+
+
+def recommend_scale(t: str, sc: dict) -> dict:
+    """작업 규모 기본 추천(읽기 전용 힌트). 규모는 AI가 요청의 명확성·의존성·흐름·재사용 가능성·불확실성으로 판단해 계약 scale에 적습니다.
+    화면·파일 수로 정하지 않고, 위험 태그나 Type E라는 이유만으로 full을 권하지 않습니다(위험은 필수 검증으로 따로 강화)."""
+    blockers = []
+    if sc.get("tokens"):
+        blockers.append("전역 디자인 계약(토큰·테마) 변경")
+    if sc.get("assets"):
+        blockers.append("자산 추가·교체")
+    rec = "light" if t in ("A", "B", "C") and not blockers else "standard"
+    return {"recommended": rec, "options": ["light", "standard", "full"], "light_blockers": blockers,
+            "note": "Light: 필요한 부분만 분석·기존 문서 부분 수정·기존 계획 재사용·탐색/프리뷰/이미지 기본 생략. Standard: 관련 요구사항·영향 분석, 필요한 문서·계획 수정. "
+                    "Full: 충분한 요구사항 분석·설계·상세 계획(디자인 탐색·프리뷰를 자동으로 요구하지 않음). 안전 하한선은 규모와 무관합니다."}
+
+
 def route(t: str, sc: dict) -> dict:
     if t == "A":
         return {"type": "A", "owner": "/product-build", "design_approval": "유지(승인 산출물 불변이어야 함)",
@@ -964,24 +1032,33 @@ def route(t: str, sc: dict) -> dict:
                 "m1": "M1 변경 요청(change open)은 Type B만 실행합니다. Type C는 /product-change 변경 패키지(디자인 범위 계약)로 처리합니다.",
                 "design_approval": "유지(Design Direction·Preview 단계 재승인 없음, 최종 통합 승인 후 패치(Amendment kind package)로 기록)",
                 "exploration": "필요 없음(단계 제출이 아니므로 디자인 탐색 의무가 적용되지 않음)",
+                "design_path": recommend_design_path("C", sc),
                 "steps": ["product_change.py status(꺼져 있으면 enable 계획 → 사용자 동의 문장 → enable --confirm --note)",
-                          f"계약: ids는 비우고 design.screens({scr})·design.units(바뀌는 VD·CMP 등)·build.regression(영향 화면 배치) → product_change.py open --contract",
+                          f"계약: ids는 비우고 design.screens({scr})·design.units(바뀌는 VD·CMP 등)·design.path(direct|preview|exploration, 아래 design_path 추천)"
+                          "·build.regression(영향 화면 배치) → product_change.py open --contract",
                           "product_change.py approve-contract --note \"<사용자 1차 승인 원문>\"",
-                          "product_design.py change open --package CP-### → 계약 범위 안에서 수정 → change verify(영향 화면 실측) → change submit",
-                          "영향 배치 verify → product_change.py regression → submit-final → approve-final --note \"<사용자 2차 승인 원문>\"(finalize가 공식 기록)"],
+                          "product_design.py change open --package CP-### → 계약 범위 안에서 수정 → change verify → change submit "
+                          "(direct: 문서(SCR·VD)만 고치고 design-preview는 고치지 않음, 화면 실측은 제품에서 / preview·exploration: 프리뷰 수정 → 영향 화면 실측)",
+                          "재작업 배치 구현·verify(direct는 브라우저 단계로 제품 화면 실측) → product_change.py regression → submit-final → "
+                          "approve-final --note \"<사용자 2차 승인 원문>\"(finalize가 공식 기록)"],
                 "fallback": f"변경 패키지를 쓸 수 없을 때만(기능 미사용·v1 등): reopen --stage {st_} → 수정 → submit → 재승인(하위 단계 재승인 포함)",
                 "affected_screens": sc.get("screens")}
     if t == "D":
         return {"type": "D", "owner": "/product-design", "via": "/product-change", "path": "change_package",
                 "design_approval": "전역 계약 변경: 계약에 design.units 'tokens'(토큰·테마·전역 시각 정책)를 명시 → 영향 화면 전체·전체 배치 회귀(엄격한 영향 판정 유지)",
+                "design_path": recommend_design_path("D", sc),
                 "steps": ["product_change.py status(꺼져 있으면 enable 계획 → 사용자 동의 문장 → enable --confirm --note)",
-                          "계약: design.units에 'tokens'와 바뀌는 CMP·VD, 위험(risky_ops)·검증 기준 명시 → open(영향: 모든 화면) → approve-contract(1차)",
+                          "계약: design.units에 'tokens'와 바뀌는 CMP·VD, design.path(preview 또는 exploration — 전역 토큰 변경은 direct 불가), "
+                          "위험(risky_ops)·검증 기준 명시 → open(영향: 모든 화면) → approve-contract(1차)",
                           "product_design.py change open --package → 수정 → change verify(전체 화면 실측) → change submit",
                           "product_change.py regression(전체 배치) → submit-final → approve-final(2차)"],
                 "fallback": "변경 패키지를 쓸 수 없을 때(기능 미사용·v1 등): reopen --stage ux_spec(토큰·공통 컴포넌트·IA) 또는 v2 테마 규칙 → 영향 화면 전체 프리뷰 재검증·재승인"}
     return {"type": "E", "owner": "/product-start", "via": "/product-change", "path": "change_package",
-            "steps": ["product_change.py status(꺼져 있으면 enable) → plan --ids(바뀌는 요구사항 ID) → 계약(ids·정책·영향 범위) → open → approve-contract(1차)",
-                      "기획 문서 개정 → snapshot-planning → (디자인 영향 시) change open --package → (계획 변경 시) snapshot-plan → 구현·검증",
+            "design_path": recommend_design_path("E", sc),
+            "steps": ["product_change.py status(꺼져 있으면 enable) → plan --ids(바뀌는 요구사항 ID) → 계약(ids·정책·영향 범위·디자인 영향이 있으면 design.path) "
+                      "→ open → approve-contract(1차)",
+                      "기획 문서 개정 → snapshot-planning → (디자인 영향 시) change open --package(direct: 문서만, preview·exploration: 문서·프리뷰) "
+                      "→ (계획 변경 시) snapshot-plan → 구현·검증(direct는 제품 화면 브라우저 실측)",
                       "regression → submit-final → approve-final(2차, finalize가 기획·디자인·계획 승인 기록)"],
             "fallback": "변경 패키지를 쓸 수 없을 때(기능 미사용·디자인 v1·진행 중 단계 등): /product-start에서 planning 재검토(T9: ps_state.py reopen --stage planning --confirm) → 재승인 후 /product-design impact → rebase --confirm"}
 
@@ -998,8 +1075,11 @@ def required(t: str, sc: dict, diff: dict) -> dict:
     if t == "C":
         return {"approvals": ["변경 계약 1차 승인(product_change.py approve-contract --note)",
                               "최종 통합 2차 승인(product_change.py approve-final --note) — Design Direction·Preview 단계 재승인 없음"],
-                "verification": ["계약 범위 검사(contract_scope_exceeded)", "프리뷰 빌드·영향 화면 실측(change verify)",
-                                 "영향 화면 배치 회귀(product_change.py regression)"]}
+                "verification": ["계약 범위 검사(contract_scope_exceeded)",
+                                 "디자인 실행 경로별 화면 검증 — direct: 제품 화면 실측(/product-build verify 브라우저 E2·토큰·공통 컴포넌트 검사), "
+                                 "preview·exploration: 프리뷰 빌드·영향 화면 실측(change verify)",
+                                 "영향 화면 배치 회귀(product_change.py regression)"],
+                "by_design_path": DESIGN_PATH_REQUIRED}
     if t == "D":
         return {"approvals": ["변경 패키지: 변경 계약 1차 승인(tokens 명시) + 최종 통합 2차 승인",
                               "(fallback) 변경 패키지를 쓸 수 없으면 변경된 계약이 있는 단계부터 재승인"],
@@ -1206,8 +1286,11 @@ def summary(project: Path, st: dict, eff: dict | None = None) -> dict | None:
         if s.get("status") != "approved":
             continue
         eff_status[k] = "approved_with_pending" if any(k in cr_stages(c) for c in active.values()) else "approved"
+    vb = visual_basis(st) if eff["ok"] else {}
     return {"enabled": enabled(st), "chain_ok": eff["ok"], "chain_errors": eff["errors"], "head": eff["head"], "effective_digest": eff["digest"],
             "applied": eff["applied"], "effective_status": eff_status,
+            # Direct 변경으로 시각 기준이 제품 구현으로 옮겨진 화면·상태(이 화면의 design-preview는 낡은 참고 — 공식 기준 아님)
+            **({"visual_basis": vb} if vb else {}),
             "amendments": [{"id": a["id"], "seq": a["seq"], "digest": a["digest"], "cr": a["cr"], "type": a["type"], "at": a["at"],
                             "files": a.get("file_transitions") or {}, "screens": a.get("screens"), "screens_known": a.get("screens") is not None,
                             "assets": sorted({x for sd in (a.get("stages") or {}).values() for x in (sd.get("assets") or {})})}
@@ -1434,11 +1517,18 @@ def _open_package_cmd(project: Path, st: dict, a) -> None:
           "base": base, "scope": {"files": files, "assets": [], "successors": {}, "successor_pending": [], "screens": screens,
                                   "screens_known": not imp.get("widened") or bool(screens), "accepted_expansions": []},
           "verification": None, "submitted": None, "approval": None, "history": [{"at": now(), "event": "opened", "package": a.package}]}
+    from pd_core import contract_design_path, design_path_of
+    path = design_path_of(c)
+    if contract_design_path(c):  # 계약에 적은 경로만 기록(적지 않은 기존 계약의 CR 형식은 그대로)
+        cr["design_path"] = path
     ch["items"][cid] = cr
-    add_history(st, "design", "change_opened", None, f"{cid} 변경 패키지 {a.package}")
+    add_history(st, "design", "change_opened", None, f"{cid} 변경 패키지 {a.package}" + (f" (디자인 실행 경로 {path})" if cr.get("design_path") else ""))
     save_state(project, st)
-    emit({"ok": True, "id": cid, "status": "open", "package": a.package, "screens": screens,
-          "next": f"계약 범위 안에서 디자인 문서·프리뷰를 고친 뒤 change verify --id {cid} → change submit --id {cid}(승인은 패키지 최종 승인으로)"})
+    nxt = (f"Direct: 필요한 디자인 문서(SCR·VD)만 고칩니다(design-preview는 고치지 않음 — 고치면 design_path_exceeded). 문서 변경이 없어도 됩니다. "
+           f"change verify --id {cid} → change submit --id {cid}. 제품 코드는 /product-build 재작업 배치로 구현하고 verify(브라우저 단계)로 "
+           f"제품 화면을 실측합니다. 화면 시각 기준은 finalize 때 제품 구현으로 옮겨집니다(승인은 패키지 최종 승인으로)") if path == "direct" else \
+        f"계약 범위 안에서 디자인 문서·프리뷰를 고친 뒤 change verify --id {cid} → change submit --id {cid}(승인은 패키지 최종 승인으로)"
+    emit({"ok": True, "id": cid, "status": "open", "package": a.package, "screens": screens, "design_path": path, "next": nxt})
 
 
 def _package_finalize_cmd(project: Path, st: dict, a) -> None:
@@ -1471,7 +1561,10 @@ def _package_finalize_cmd(project: Path, st: dict, a) -> None:
             if (cr.get("submitted") or {}).get("digest") != (bundle.get("design") or {}).get("submitted_digest"):
                 block("package_cr_mismatch", "디자인 제출 스냅샷이 최종 승인 묶음과 다릅니다.")
             snap = _change_snapshot(project, st, cr, ev, eff)
-            append_amendment(st, cr, snap, note, cr["submitted"]["digest"], digest(cr["verification"]))
+            bd = bundle.get("design") or {}
+            # 화면·상태 시각 기준 전환(Direct → product, preview_resync → preview)은 최종 승인 묶음의 값 그대로 패치에 묶습니다(digest·체인으로 보존)
+            append_amendment(st, cr, snap, note, cr["submitted"]["digest"], digest(cr["verification"]),
+                             {"design_path": bd.get("path"), "visual_basis": bd.get("visual_basis")})
         if not done_basis:
             old = st["based_on"]
             st["based_on"] = {"discovery_revision": gate.get("discovery_approved_revision"), "planning_revision": gate.get("planning_approved_revision"),
@@ -1637,9 +1730,35 @@ def package_violations(project: Path, st: dict, cr: dict, res: dict) -> list[str
     allowed_screens = {x.split("-ST")[0] for x in allowed if x.startswith("SCR-")}
     out = []
     from pd_impact import changed_ids
+    from pd_core import design_path_of
+    path = design_path_of(c)
+    resync = {str(x).split("-ST")[0] for x in ((c.get("design") or {}).get("preview_resync") or [])}
+    product_screens = {k.split("-ST")[0] for k in visual_basis(st)}  # 시각 기준이 제품 구현으로 옮겨진 화면(프리뷰는 낡은 참고)
     get_old = old_bytes_fn(project, cr["base"].get("head_commit") or "", cr["base"]["files"])
     closures = preview_screen_closures(project)
+    if path == "direct":
+        # Direct 경로 초과(design_path_exceeded): 프리뷰 수정, 새 공통 컴포넌트·새 화면, 자산 추가·교체는 direct로 할 수 없음
+        for d in res.get("diff") or []:
+            if str(d.get("kind") or "").startswith("asset"):
+                out.append(f"{DESIGN_PATH_EXCEEDED}: 자산 {d.get('asset') or d.get('path')} 변경은 direct 경로에서 할 수 없습니다(preview 경로로 계약 개정)")
     for rel in res["changed_files"]:
+        if path == "direct" and rel.startswith(PREVIEW_DIR + "/"):
+            out.append(f"{DESIGN_PATH_EXCEEDED}: {rel} — direct 경로는 design-preview를 고치지 않습니다(프리뷰 검증이 필요하면 design.path를 preview로 계약 개정)")
+            continue
+        if path == "direct" and rel in (SCREENS_FILE, UISYS_FILE):
+            ob = get_old(rel)
+            ot = strip_fences(ob.decode("utf-8", "replace")) if ob else ""
+            nt = strip_fences((project / rel).read_text(encoding="utf-8")) if (project / rel).is_file() else ""
+            new_ids = sorted(set(re.findall(r"^#{2,3}\s+((?:SCR|CMP)-\d{3})\b", nt, re.M)) - set(re.findall(r"^#{2,3}\s+((?:SCR|CMP)-\d{3})\b", ot, re.M)))
+            new_ids += sorted(set(re.findall(r"^\|\s*(CMP-\d{3})\b", nt, re.M)) - set(re.findall(r"(CMP-\d{3})", ot)))
+            if new_ids:
+                out.append(f"{DESIGN_PATH_EXCEEDED}: {rel}에 새 화면·공통 컴포넌트 {sorted(set(new_ids))} — 기존 디자인 시스템 밖 구성은 direct로 할 수 없습니다(preview 경로로 계약 개정)")
+        if rel.startswith(PREVIEW_DIR + "/") and product_screens:
+            users = {sid for sid, fs in closures.items() if rel in fs}
+            stale = sorted((users & product_screens) - resync)
+            if stale:
+                out.append(f"{PREVIEW_SUPERSEDED}: {rel} — {', '.join(stale)}의 시각 기준은 Direct 변경으로 제품 구현입니다. 낡은 프리뷰로 최신 승인 디자인을 "
+                           f"덮어쓰지 않도록, 프리뷰를 최신 기준으로 다시 맞춘다는 것을 계약 design.preview_resync에 적어야 합니다")
         if rel.startswith("docs/design/"):
             ob = get_old(rel)
             nb = (project / rel).read_bytes() if (project / rel).is_file() else b""
@@ -1676,6 +1795,22 @@ def package_violations(project: Path, st: dict, cr: dict, res: dict) -> list[str
         elif rel == (st.get("config") or {}).get("theme_file") and "tokens" not in allowed:
             out.append(f"{rel}: 테마 변경은 계약에 없습니다")
     return out
+
+
+DESIGN_PATH_EXCEEDED = "design_path_exceeded"
+PREVIEW_SUPERSEDED = "preview_superseded"
+
+
+def cr_design_path(project: Path, cr: dict) -> str | None:
+    """패키지 디자인 변경의 현재 디자인 실행 경로: 진행 중 패키지의 지금 계약 기준(열린 뒤 계약 개정으로 경로가 바뀌어도 따라감).
+    계약에 경로를 적지 않았으면 None(기존 동작). 패키지가 진행 중이 아니면 열 때 기록한 값."""
+    if not cr.get("package"):
+        return None
+    from pd_core import active_package, contract_design_path
+    pk = active_package(project) or {}
+    if pk.get("id") == cr["package"] and not pk.get("invalid"):
+        return contract_design_path(((pk.get("contract") or {}).get("scope")) or {})
+    return cr.get("design_path")
 
 
 def _apply_eval(st: dict, cr: dict, ev: dict, event: str) -> None:
@@ -1744,8 +1879,14 @@ def _blocking_eval(project: Path, st: dict, cr: dict, ev: dict) -> None:
         _apply_eval(st, cr, ev, "check")
         save_state(project, st)
         if cr.get("package"):
+            viol = ev.get("package_violations") or []
+            for code, msg in ((DESIGN_PATH_EXCEEDED, "계약의 디자인 실행 경로(direct)로 할 수 없는 변경입니다. 실행을 멈춥니다. 경로 적합성을 다시 평가해 "
+                                                     "계약을 개정합니다(direct → preview는 검증 강화라 기술적 개정으로 승인 승계, 새 토큰·범위 확대는 추가 승인)."),
+                              (PREVIEW_SUPERSEDED, "Direct로 시각 기준이 제품 구현으로 옮겨진 화면의 낡은 프리뷰를 고치려 합니다. 최신 승인 디자인을 덮어쓰지 않도록 멈춥니다.")):
+                if any(v.startswith(code) for v in viol):  # 경로 초과가 섞여 있으면 경로 재평가가 먼저(모든 위반을 함께 보여 줌)
+                    block(code, msg, violations=viol, next="amend-contract(design.path 또는 design.preview_resync) → 필요하면 approve-contract")
             block("contract_scope_exceeded", f"{cr['package']} 변경 계약 밖의 디자인 변경입니다. 실행을 멈춥니다(새 디자인 결정 → 계약 개정·추가 승인).",
-                  violations=ev.get("package_violations"))
+                  violations=viol)
         block("change_escalated", f"실제 변경이 최소 유형 {ev['plan']['type']['minimum']}를 요구합니다(선택 {cr['type']['selected']}). 재분류가 필요합니다.",
               reasons=ev["plan"]["type"]["reasons"], route=ev["plan"]["route"])
     if ev["expanded"]:
@@ -1755,7 +1896,8 @@ def _blocking_eval(project: Path, st: dict, cr: dict, ev: dict) -> None:
                                                          or dc.get("diff_digest") == ev["diff"]["digest"]):
         block("pre_confirmation_required", "실제 변경에 판정이 확정되지 않은 항목이 있습니다. 사용자 확인 후 change scope --accept --note로 기록하세요.",
               reasons=ev["plan"]["pre_confirmation_reasons"])
-    if not ev["diff"]["files"] and not ev["diff"]["assets"]:
+    if not ev["diff"]["files"] and not ev["diff"]["assets"] and cr_design_path(project, cr) != "direct":
+        # Direct 패키지 디자인 변경은 문서 변경이 없어도 됩니다(기존 디자인 시스템 안의 변경 — 시각 기준 전환만 기록)
         block("no_changes", "기준 대비 바뀐 것이 없습니다.")
 
 
@@ -1811,12 +1953,19 @@ def _verify_cmd(project: Path, st: dict, a) -> None:
                 screen_rec = screen_rec["record"]
     if not all(c["ok"] for c in checks):
         result = "fail"
+    path_now = cr_design_path(project, cr)
+    if path_now:
+        cr["design_path"] = path_now  # 계약 개정으로 경로가 바뀌었으면 기록도 지금 경로로
     d2 = cr_diff(project, st, cr)  # 빌드가 파일을 바꾸지 않았는지(lock 파일 등)
     cr["last_evaluation"]["diff_digest"] = d2["digest"]
     cr["verification"] = {"result": result, "at": now(), "diff_digest": d2["digest"], "screens": cr["scope"].get("screens"),
                           "screens_known": cr["scope"].get("screens") is not None, "checks": checks, "steps": steps,
                           "preview_touched": preview_touched, "minimum": ev["plan"]["type"]["minimum"],
-                          "screen_verification": screen_rec if preview_touched else {"status": "not_applicable", "reason": "프리뷰 파일 변경 없음"}}
+                          "screen_verification": screen_rec if preview_touched else
+                          ({"status": "deferred_to_product", "reason": "Direct 경로: 화면 실측은 제품에서(/product-build verify 브라우저 E2) — "
+                                                                       "최종 통합 묶음이 영향 화면·상태의 제품 실측을 확인합니다"}
+                           if path_now == "direct" else {"status": "not_applicable", "reason": "프리뷰 파일 변경 없음"}),
+                          **({"design_path": path_now} if path_now else {})}
     cr["status"] = "verified" if result == "pass" else "in_progress"
     cr["history"].append({"at": now(), "event": "verified" if result == "pass" else "verify_failed"})
     save_state(project, st)
@@ -1940,7 +2089,8 @@ def _change_snapshot(project: Path, st: dict, cr: dict, ev: dict, eff: dict) -> 
             "screen_verification": {k: (ver.get("screen_verification") or {}).get(k) for k in ("status", "passed", "run_id", "report_sha256", "screens", "waiver")}}
 
 
-def append_amendment(st: dict, cr: dict, snap: dict, note: str, submitted_digest: str, verification_digest: str | None) -> dict:
+def append_amendment(st: dict, cr: dict, snap: dict, note: str, submitted_digest: str, verification_digest: str | None,
+                     extra: dict | None = None) -> dict:
     """패치를 체인 끝에 붙이고 CR을 승인 상태로 바꿉니다(st를 직접 바꿈). approve는 실제 상태에, verify는 복사본(가정 상태)에 씁니다."""
     ch = st["changes"]
     chain = ch["chain"]
@@ -1950,7 +2100,8 @@ def append_amendment(st: dict, cr: dict, snap: dict, note: str, submitted_digest
            "stages": snap["stages"], "file_transitions": snap["file_transitions"], "screens": snap["screens"],
            "rights_inheritance": snap.get("rights_inheritance") or {}, "screen_verification": snap.get("screen_verification"),
            "submitted_digest": submitted_digest, "verification_digest": verification_digest,
-           "consent_digest": digest(cr["consent"]), "statement": note, "at": now(), "prev": ch["head"].get("digest")}
+           "consent_digest": digest(cr["consent"]), "statement": note, "at": now(), "prev": ch["head"].get("digest"),
+           **{k: v for k, v in (extra or {}).items() if v}}  # design_path·visual_basis(있을 때만 — 기존 패치 형식 그대로)
     amd["digest"] = amendment_digest(amd)
     chain.append(amd)
     ch["head"] = {"count": len(chain), "digest": amd["digest"]}

@@ -420,6 +420,15 @@ def em_file_record(project: Path, rel: str) -> dict:
 
 
 
+def scoped_evidence_digest(ui: dict, scope_tree: str | None) -> str:
+    """배치 범위 UI 증거 digest: 상태·브라우저·토큰 판정 + 배치 범위 코드 트리(전체 코드 트리 대신).
+    다른 배치의 코드만 바뀐 재검증에서 이 배치의 판정·범위 코드가 같으면 같은 증거로 보고 승인을 유지합니다(증거 무효화 기준은 freshness와 같음)."""
+    return digest({"states": {k: (v.get("status"), v.get("level")) for k, v in (ui.get("states") or {}).items()},
+                   "browser": {k: (ui.get("browser") or {}).get(k) for k in ("status", "blocking")},
+                   "tokens": {k: (v or {}).get("ok") for k, v in (ui.get("tokens") or {}).items()},
+                   "scope_tree": scope_tree})
+
+
 def evidence_digest(ui: dict) -> str:
     """UI 증거 요약 digest(승인 기록과 비교): 상태별 판정·브라우저 판정·토큰 결과·코드 버전(실행 ID는 제외: 같은 코드·같은 결과면 같음)."""
     return digest({"states": {k: (v.get("status"), v.get("level")) for k, v in (ui.get("states") or {}).items()},

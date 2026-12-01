@@ -1,0 +1,16 @@
+# docs/build/runtime.toml 예시(선택) — 제품 요구사항과 무관한 실행 환경 설정입니다.
+# 구현 계획 승인 해시 대상이 아니므로 바꿔도 계획이 outdated가 되지 않습니다(재승인 불필요). reference/verification.md 7-1.
+
+[env]                     # 검증 명령에 넘길 환경 변수(대문자, PB_* 금지)
+# PYTEST_XDIST_WORKERS = "4"
+
+[share]                   # 같은 회귀 실행 안에서 결과를 배치 간 공유해도 안전한 단계(배치에 따라 결과가 같은 명령만)
+# steps = ["unit"]
+
+# [services.test-pg]      # requires = ["test-pg"] 단계 전에 실제 상태 확인. 실패는 environment_failed(상태 불변)
+# check = "pg_isready -h 127.0.0.1 -p 5433"
+# timeout = 20
+
+[concurrency]
+# machine_lock = true     # 머신 단위로 무거운 검증을 하나씩(기본 꺼짐)
+# wait_seconds = 1800

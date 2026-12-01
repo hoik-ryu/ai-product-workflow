@@ -317,3 +317,9 @@ digest(SHA-256)는 **내용 지문**입니다. **암호학적 서명이 아니�
 - 패키지 CR은 `change approve`로 승인하지 않습니다(`package_cr_final_only`). `change submit`까지 한 뒤 패키지 최종 통합 승인 → `change package-finalize --package`가 영향 단계만 범위 rebase하고 Amendment(kind `package`, `package` 필드)를 덧붙입니다. 실패하면 되돌립니다(`rollback_on_failure`).
 - 패키지 CR의 변경 diff에서는 기획 문서와 `state.yaml`을 다른 범위로 세지 않습니다(기획은 패키지가 따로 관리).
 
+**디자인 실행 경로**(계약 `design.path`, 변경 유형과 별개 — `/product-change` `reference/change-package.md` 2.2절):
+- `change plan`의 `route.scale`이 유형별 작업 규모 기본 추천(A·B·C → light, D·E → standard)과 Light와 맞지 않는 사실을 보여 줍니다. 규모는 AI가 요청의 명확성·의존성·재사용 가능성으로 판단해 계약 `scale`에 적습니다(`/product-change` reference 2.3절).
+- `change plan`의 `route.design_path`가 C·D·E마다 추천(`recommended`)과 direct를 막는 사실(`direct_blockers`: 토큰·테마, 자산)을 보여 주고, `required.by_design_path`가 경로별 생략·유지 검증을 보여 줍니다. A·B는 해당 없음.
+- `direct` 패키지 CR(`design_path: direct`): 필요한 문서만 고칩니다(문서 변경이 없어도 verify·submit 가능 — 시각 기준 전환 기록). `change verify`는 프리뷰 검사·빌드·실측을 하지 않고 `screen_verification: deferred_to_product`로 기록합니다(제품 화면 실측은 `/product-change` 최종 묶음이 Build 검증 기록으로 확인). design-preview 수정, 02·04의 새 화면·공통 컴포넌트, 자산 추가·교체는 `design_path_exceeded`로 멈춥니다.
+- 시각 기준(`status`의 `changes.visual_basis`): Direct 패키지 finalize 때 패치에 `design_path`·`visual_basis`(화면·상태 → `source: product`, 패키지·배치·실행·상태·뷰포트)가 기록되고, 그 화면의 공식 시각 기준은 승인 문서 + 검증된 제품 구현이 됩니다. 기존 프리뷰 파일·승인 기록은 바꾸지 않습니다. 이후 패키지 CR이 그 화면의 프리뷰 파일을 고치면 계약 `design.preview_resync`에 그 화면이 없을 때 `preview_superseded`로 멈추고, 있으면 프리뷰 검증 후 finalize에서 `source: preview`로 되돌립니다(이력은 체인에 남음). 유효 기준 digest(`effective_digest`)는 단계 기록만 다루므로 시각 기준 전환으로 바뀌지 않습니다.
+

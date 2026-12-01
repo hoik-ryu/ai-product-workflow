@@ -65,6 +65,8 @@ requires = []                                           # 필요한 환경. 없�
 | `fault_injection` | 통과하던 테스트를 **같은 배치**에서 실패시켰다가 다시 통과, 또는 실패 때와 같은 코드로 통과, 또는 회귀 뒤 이전 코드로 되돌림 | 아니요(별도 유형) |
 | `test_changed` | 실패와 통과 사이에 그 테스트의 기존 줄이 바뀌거나 지워짐, 또는 skip 같은 약화 표기 추가(줄 추가만은 허용) | 아니요 |
 
+- 비교 범위: Python은 그 테스트 함수(`def`), JS·TS(`.js`·`.jsx`·`.ts`·`.tsx`·`.mjs`·`.cjs`)는 그 `it()`/`test()` 블록(제목이 정확히 한 번 나오는 블록, 시작 줄부터 같은 들여쓰기의 닫는 줄까지)만 비교합니다. 같은 파일의 다른 테스트를 고쳐도 그 테스트의 E3는 유지됩니다. 블록을 찾지 못하면(같은 제목 여럿, `it.each`·템플릿 제목 등) 파일 전체를 비교하고, 약화 표기(`describe.skip` 등)는 블록 밖이어도 파일 전체에서 검사합니다.
+
 - 정상 코드를 일부러 훼손했다가 복구한 기록은 실제 결함 수정 이력으로 인정하지 않습니다.
 - **결함 주입 증거 인정**
   - AC별로 사용자 승인이 있을 때만 그 AC의 목표 E3를 충족한 것으로 봅니다: `accept-fault-injection --batch --ac --note`.
@@ -167,15 +169,46 @@ requires = []                                           # 필요한 환경. 없�
 ## 7. 실패와 재시도
 
 - 최종 검증이 실패하면 `verify_failed`입니다. `resume --batch Bxx`로 다시 열어 고치고 → `batch-submit` → `verify`.
-- 같은 배치의 검증이 연속 `max_retries`회 실패하면 `failed`입니다. 사용자 결정(`resume --retry-failed --note`)이 있어야 재개합니다.
+- 같은 배치의 **최종** 검증이 연속 `max_retries`회 실패하면 `failed`입니다. 사용자 결정(`resume --retry-failed --note`)이 있어야 재개합니다. 구현 중 확인 실행(`--lock`, 의도적인 실패 우선 테스트 포함)은 `attempts.probe`에 따로 세고 최종 재시도 한도에 넣지 않습니다(배치를 failed로 만들지 않음).
+- **실행 환경 실패**(`environment_failed`): 검증 명령을 실행할 수 없음(exit 126·127) 또는 `runtime.toml` 필수 서비스 사전 확인 실패. 제품 검증 실패가 아니므로 배치 상태·검증 기록·승인·재시도 횟수·E3 이력을 바꾸지 않습니다. 환경을 복구한 뒤 다시 verify합니다. 시간 초과·리포트 문제는 지금처럼 검증 실패입니다.
+- **중단된 실행**: 검증 중 프로세스가 끝나면(재부팅·강제 종료) 그 실행은 증거로 쓰이지 않고 상태도 바뀌지 않습니다. `progress`가 `interrupted`로 보여 주고 다음 verify가 `INTERRUPTED`로 표시만 합니다(자동 재실행 없음).
 - 검증을 통과시키려고 기존 테스트를 약하게 만들지 않습니다(`batch-submit`이 확인을 요구함).
 - Playwright 같은 브라우저 검사는 선택입니다(`optional = true`, `requires = ["playwright"]`). 설치되지 않은 환경에서도 단위·API 테스트만으로 검증할 수 있습니다.
+
+## 7-1. 실행 환경 설정(`docs/build/runtime.toml`, 선택)
+
+제품 요구사항과 무관한 실행 설정입니다. 계획 승인 해시 대상이 아니므로 바꿔도 계획이 outdated가 되지 않고 재승인이 필요 없습니다(예시: `templates/runtime.example.toml`).
+
+| 표 | 하는 일 |
+|---|---|
+| `[env]` | 워커 수·병렬도 등 검증 명령에 넘길 환경 변수(대문자 이름, 문자열·정수, `PB_*` 금지). 실행 기록(`run.json`의 `runtime_env`)에 남고 결과 공유 키에 들어갑니다 |
+| `[share] steps` | 같은 회귀 실행(`/product-change regression`) 안에서 결과를 배치 간에 공유해도 안전한 단계(배치에 따라 결과가 달라지지 않는 명령, 예: 전체 단위 테스트). 명령·작업 폴더·리포트 설정·필요 환경·`[env]`·코드/테스트 트리·의존성이 모두 같고 원래 실행이 유효(실행 중 코드 불변)하며 결과가 passed·failed일 때만 공유합니다. 공유된 단계는 `shared_from`(원래 실행·배치)으로 표시되고, **AC·E3·UI 판정은 배치마다 따로** 합니다. 적지 않으면 공유하지 않습니다(`PB_BATCH`를 쓰는 명령은 적지 않음) |
+| `[services.<requires 이름>] check` | 그 환경이 필요한 단계 전에 실제 상태 확인(예: DB 접속). 실패는 `environment_failed` |
+| `[concurrency] machine_lock` | 머신 단위로 무거운 검증을 하나씩(OS 파일 잠금 — 프로세스가 끝나면 자동 해제). `wait_seconds`를 넘기면 `environment_busy`(상태 불변). 기본 꺼짐 |
+
+## 7-2. 검증 수준과 시점(새 상태 체계 없음)
+
+| 수준 | 명령 | 언제 |
+|---|---|---|
+| 빠른 확인 | `guard`·`ui-guard`, `/product-change check`(범위·실행 계획) | 작은 변경 직후마다 |
+| 대상 검증 | `verify --batch B --lock L [--steps]`(구현 중), `verify --batch B`(바뀐 배치) | 배치 구현 완료·관련 테스트 |
+| 통합 검증 | `/product-change regression`(증분: 유효한 검증 재사용, 바뀐 배치만 실행 · `--force` 전체) | 사용자가 검증을 요청할 때, 커밋·배포 준비, 패키지 완료(`submit-final` 전) |
+
+- 모든 커밋에 통합 검증을 강제하지 않습니다. 대신 미실행·유예 검증은 통과로 기록하지 않습니다: `browser_pending`은 최종 UI 승인을 막고, `/product-change gate`가 `deferred`(검증되지 않은 배치·`browser_pending`·패키지 회귀 미실행/낡음)로 보여 줍니다. 계약 배치의 `browser_pending`은 패키지 `submit-final`을 막고, 실제 배포 직전 `/product-change gate --deploy`는 배포 대상 배치의 미검증·`browser_pending`을 막습니다.
+- 최종 승인·finalize·공식 배포 게이트는 그대로입니다(위험 태그·계약 필수 검증·Direct 제품 실측 포함).
+
+## 7-3. 증거 저장
+
+- 태그 테스트 파일 사본은 내용 주소(`evidence/blobs/<sha256>.<ext>`)로 한 번만 저장합니다(실행·배치마다 복사하지 않음). 이전 실행의 `testfiles/` 사본은 그대로 읽습니다.
+- 공유된 단계는 리포트·로그를 다시 쓰지 않고 원래 실행의 것을 가리킵니다.
+- `evidence-prune`(기본: 계획만) → `--apply`: 대체된 실행 폴더·안 쓰는 사본·공유 기록만 지웁니다. 지우지 않는 것: 현재 검증·승인·확인 실행·재시도 기록의 실행, E3 이력과 고정 증거(pinned)의 실행·테스트 사본, 그 실행이 공유로 가리키는 실행, 실행 중인 실행. 실패 분석용 상세 증거(최근 실패 실행의 로그·리포트)는 재시도 기록이 가리키므로 남습니다.
+- `progress`: 실행 중 검증(배치·단계 n/전체·경과 초)과 중단된 실행(읽기 전용).
 
 ## 8. 명령
 
 | 명령 | 하는 일 |
 |---|---|
-| `verify --batch B --lock L [--steps a,b] [--available x]` | 구현 중 확인 실행(상태 유지, 실패→통과 이력 기록, 연속 실패 한도) |
+| `verify --batch B --lock L [--steps a,b] [--available x]` | 구현 중 확인 실행(상태 유지, 실패→통과 이력 기록, 최종 재시도 한도와 분리) |
 | `verify --batch B [--available x]` | 최종 검증(모든 단계) → `verified` / `verify_failed` / 한도 초과 `failed` |
 | `ac-report [--batch B]` | AC별 상태·수준·목표·사유·증거 유형, 목표 변경·승인 이력과 증거 유효성(읽기 전용) |
 | `impact` | 재검증 대상 배치와 차단되는 후속 배치(읽기 전용) |
@@ -184,3 +217,5 @@ requires = []                                           # 필요한 환경. 없�
 | `target --batch B --ac A --level E2 --reason --note` | AC 목표 변경(사용자 승인, 이력 보존) |
 | `accept-fault-injection --batch B --ac A --note` | 이 AC에 한해 결함 주입 증거 인정(사용자 승인) |
 | `status` | `needs_reverify`(재검증 필요 배치와 이유) |
+| `progress` | 실행 중·중단된 검증(읽기 전용) |
+| `evidence-prune [--apply]` | 대체된 증거 정리(기본은 계획만, 승인·E3 근거 보존) |

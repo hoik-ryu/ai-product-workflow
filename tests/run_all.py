@@ -72,12 +72,15 @@ def main() -> int:
         print(f"  {k}: {v}  — {CONDITIONS.get(k, '')}")
     print()
     rows = []
-    for s in suites:
+    t_start = time.time()
+    for i, s in enumerate(suites, 1):
         extra = ["--real-browser"] if s.name == "product_workflow_e2e_test.py" and "--e2e-real-browser" in args else []
+        # 진행 표시(파일로 보내도 바로 보이게 flush): 현재 스위트·순번·경과 시간
+        print(f"..   [{i}/{len(suites)}] {s.name} 실행 중 · 경과 {round(time.time() - t_start)}초", flush=True)
         r = run_suite(s, extra)
         rows.append(r)
         flag = "FAIL" if (r["FAIL"] or r["exit"] != 0 or not r["result_line"]) else ("SKIP" if r["SKIP"] else "ok")
-        print(f"{flag:4} {r['name']:45} PASS {r['PASS']:4}  FAIL {r['FAIL']:3}  SKIP {r['SKIP']:3}  exit {r['exit']}  {r['secs']}s")
+        print(f"{flag:4} {r['name']:45} PASS {r['PASS']:4}  FAIL {r['FAIL']:3}  SKIP {r['SKIP']:3}  exit {r['exit']}  {r['secs']}s", flush=True)
         for x in r["fails"] + r["skips"]:
             print("       " + x[:200])
         if r["tail"]:

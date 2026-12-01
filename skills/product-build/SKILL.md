@@ -108,7 +108,7 @@ disable-model-invocation: true
    - `branch_recommendation`이 있으면 한 줄로 알립니다(브랜치를 만들지 않음).
 3. 작업을 `next_task` 순서대로 구현합니다.
    - 계획의 화면·AC·컴포넌트와 승인된 UX Spec(02 화면 상태·문구·권한)을 따릅니다. `scan`의 기존 컴포넌트를 먼저 재사용합니다.
-   - **화면·컴포넌트 배치**(`reference/ui.md` §4): `[ui]` 프로젝트의 `kind = "ui"` 배치는 아래가 없으면 `batch-start`가 거부합니다(`ui_plan_required`). 구현 전에 `ui-brief --batch Bxx` → `.ai-workflow/build/ui/Bxx/plan.json`(UI Plan) 작성 → `ui-plan-validate --batch Bxx` 통과. 대응표에 있는 부품은 반드시 재사용하고, `design-preview/`는 시각 참고만 합니다(import·복사 금지). 배치에 `touches`(소유하지 않지만 바꾸는 화면)가 있으면 UI Plan `touched`에 화면별 변경 내용(`changes`)·변경 경로(`via`)와 대표 상태(`states`)·위임(`covered_by`)·원장 예외(`exempt`) 중 하나를 적습니다. 대표 상태 증거(E2 또는 사용자 확인 EM)가 없으면 최종 UI 승인이 막힙니다(`reference/ui.md` §4.1).
+   - **화면·컴포넌트 배치**(`reference/ui.md` §4): `[ui]` 프로젝트의 `kind = "ui"` 배치는 아래가 없으면 `batch-start`가 거부합니다(`ui_plan_required`). 구현 전에 `ui-brief --batch Bxx` → `.ai-workflow/build/ui/Bxx/plan.json`(UI Plan) 작성 → `ui-plan-validate --batch Bxx` 통과. 대응표에 있는 부품은 반드시 재사용하고, `design-preview/`는 시각 참고만 합니다(import·복사 금지). UI Brief의 `visual_basis`에 있는 화면(변경 패키지 Direct 경로로 시각 기준이 승인 문서 + 검증된 제품 구현으로 옮겨졌거나 진행 중인 화면)은 그 프리뷰가 낡은 참고이므로 시각 기준으로 쓰지 않습니다(`visual_ref`로 지정하면 `preview_superseded`). 승인 문서·디자인 시스템(토큰·대응 부품)·현재 제품 화면을 기준으로 구현하고, 프리뷰를 만들거나 고치지 않습니다. 배치에 `touches`(소유하지 않지만 바꾸는 화면)가 있으면 UI Plan `touched`에 화면별 변경 내용(`changes`)·변경 경로(`via`)와 대표 상태(`states`)·위임(`covered_by`)·원장 예외(`exempt`) 중 하나를 적습니다. 대표 상태 증거(E2 또는 사용자 확인 EM)가 없으면 최종 UI 승인이 막힙니다(`reference/ui.md` §4.1).
    - 계획의 신규 부품을 만들면 `ui-map register --source built --batch Bxx`로 등록합니다. 배치 제출 전에 `ui-map check --batch Bxx`, `token-check`, `token-audit --batch Bxx`를 실행해 결과를 보고합니다. `verify`도 대응표가 있으면 배치 범위 중복 부품을 차단하고, UI Plan의 재사용 부품을 코드가 쓰지 않으면 `planned_reuse_not_used`로 보고합니다(정적 참조는 렌더링 증거가 아님). 토큰 예외·감사 예외는 사유와 사용자 문장이 있어야 등록·변경·삭제합니다(`ui-map except`·`unexcept`). 예외가 바뀌면 그 기준으로 검증된 UI 배치는 다시 검사합니다.
    - **화면 상태 테스트는 상태 태그를 붙입니다**(`reference/ui.md` §5: `[SCR-001-ST2] …`). Must 화면의 정의된 상태는 E2가 필요합니다. 자동화하지 못한 확인(키보드·스크린리더 등)은 사용자가 직접 확인한 문장을 받아 `evidence-manual add`로 기록합니다(EM은 E2를 대신하지 않음). 브라우저 단계는 프로필의 `pb-ui` 단계로 실행합니다(§6). 도구 설치는 사용자 확인 후.
    - 명세에 없는 정책은 임의로 확정하지 않습니다(`reference/ledger.md`).
@@ -122,7 +122,7 @@ disable-model-invocation: true
 5. 모든 작업이 끝나면 `batch-submit --batch Bxx --lock <id>`.
    - `test_changes_need_confirmation`: 바뀐 테스트와 이유를 보여 주고 확인을 받은 뒤 `--confirm-test-changes --note`.
    - 성공하면 배치는 `implemented`입니다.
-6. `verify --batch Bxx`(최종 검증, 모든 단계). 결과를 AC별로 보고합니다(통과·부족·실패·미실행·테스트 없음과 사유). UI 흐름 배치는 `ui` 결과(상태별 증거·브라우저 차단·미실행·토큰)와 `final_approval_blockers`도 보고합니다(`ui-evidence --batch`). 필수 브라우저 단계가 실행되지 않았으면 `browser_pending`으로 분명히 말합니다(verify는 끝나도 UI 승인은 막힘).
+6. `verify --batch Bxx`(최종 검증, 모든 단계 — 작은 변경마다 반복하지 않고 배치 구현이 끝났을 때. 변경 직후에는 `guard`·`ui-guard` 빠른 확인, 여러 배치 통합 검증은 `/product-change regression`이 유효한 검증을 재사용합니다 — `reference/verification.md` 7-2). `environment_failed`(명령 없음·필수 서비스 사전 확인 실패)는 제품 실패가 아니므로 상태를 바꾸지 않습니다 — 환경을 복구해 다시 실행합니다. 워커 수·병렬도 같은 실행 설정은 `docs/build/runtime.toml`(계획 승인과 분리)에 둡니다. 결과를 AC별로 보고합니다(통과·부족·실패·미실행·테스트 없음과 사유). UI 흐름 배치는 `ui` 결과(상태별 증거·브라우저 차단·미실행·토큰)와 `final_approval_blockers`도 보고합니다(`ui-evidence --batch`). 필수 브라우저 단계가 실행되지 않았으면 `browser_pending`으로 분명히 말합니다(verify는 끝나도 UI 승인은 막힘).
    - **UI 배치 최종 승인**(`reference/ui.md` §7): `ui-review --batch Bxx`의 묶음을 사용자에게 보여 주고, 사용자가 화면을 직접 확인한 뒤 `approve batch --batch Bxx --review <review_id> --by <승인 주체> --note '<승인 문장>'`. 수정 요청은 `ui-feedback add`(사용자 원문)로 기록하고 경로(`code_fix`·`design_change`·`needs_decision`)를 따릅니다. 디자인 변경은 코드로 바꾸지 않고 `/product-design` 절차로 안내합니다.
    - `verified`: 다음으로 갑니다.
    - `verify_failed`: 원인이 코드·테스트면 `resume --batch Bxx`로 다시 열어 고치고 → `batch-submit` → `verify`. 기존 테스트를 약하게 만들어 통과시키지 않습니다. 환경이 없어 `not_run`이면 그대로 보고하고 멈춥니다.
@@ -140,7 +140,7 @@ disable-model-invocation: true
    - `external_changes`: 바뀐 파일과 분류를 보여 줍니다. 사용자가 이 배치 작업으로 받아들이면 `--accept-changes --note`. 아니면 사용자가 정리합니다.
    - `checkpoint_corrupt`: 선택지(`--restore-checkpoint prev` 또는 `rebuild --note`)를 설명하고 결정을 받습니다.
    - `failed_needs_decision`: 실패 원인을 보여 주고, 사용자가 방향을 정하면 `--retry-failed --note`.
-   - `protected_path_changed`: 보호 경로 변경을 되돌려야 재개할 수 있다고 알리고 멈춥니다.
+   - `protected_path_changed`: 보호 경로 변경을 되돌려야 재개할 수 있다고 알리고 멈춥니다. 진행 중 변경 패키지가 승인 범위로 만든 경로(기획·계획 제안 해시, 제출된 패키지 디자인 변경 결과 해시, 패키지 상태 파일)만 예외로 허용·기록되며(일반 재개·`--reverify`·실행 검사 같은 기준), 커밋 여부는 승인 근거가 아닙니다.
 
 ## 8단계 — 일시 중지(`pause`)
 

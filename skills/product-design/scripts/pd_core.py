@@ -368,6 +368,48 @@ def read_gate(project: Path) -> dict:
 CHANGE_STATE_REL = ".ai-workflow/change.json"
 PACKAGE_ACTIVE = ("executing", "escalated", "awaiting_final_approval", "finalizing")
 
+# 디자인 실행 경로(변경 유형 A–E와 별개의 축). 계약 design.path가 없으면 기존 동작(preview)입니다(하위 호환).
+# - direct: 승인된 디자인 시스템(토큰·공통 컴포넌트·UI 패턴)으로 제품 코드에 바로 반영, 제품 화면 실측으로 검증(프리뷰 수정·빌드·실측 없음)
+# - preview: design-preview 구현 → 영향 화면 실측(기존 경로)
+# - exploration: 디자인 탐색(/product-design explore) → preview 경로(기존 경로)
+DESIGN_PATHS = ("direct", "preview", "exploration")
+DESIGN_PATH_DEFAULT = "preview"
+
+
+def contract_design_path(c: dict | None) -> str | None:
+    """계약에 적힌 디자인 실행 경로(소문자). 적지 않았으면 None(기존 동작 = preview)."""
+    v = ((c or {}).get("design") or {}).get("path")
+    return str(v).strip().lower() if isinstance(v, str) and v.strip() else None
+
+
+def design_path_of(c: dict | None) -> str:
+    return contract_design_path(c) or DESIGN_PATH_DEFAULT
+
+
+# 작업 규모(변경 유형·디자인 실행 경로·위험도와 별개의 축). 계약 scale이 없으면 standard(하위 호환).
+# 규모는 기본 실행 수준(무엇을 새로 만들지·무엇을 재사용할지)을 정할 뿐 안전 하한선(계약 범위·무결성·회귀·위험 검증·Direct 제품 실측·
+# 테스트 보호·finalize·승인 정책)을 바꾸지 않습니다. 자연어 해석은 AI가 하고 엔진은 결정적 사실로 일관성만 검증합니다.
+SCALES = ("light", "standard", "full")
+SCALE_DEFAULT = "standard"
+SCALE_RANK = {s: i for i, s in enumerate(SCALES)}
+# 실행 계획 항목: 생략 선언(execution.skip)할 수 있는 작업. 안전 하한선 항목은 생략할 수 없습니다.
+EXEC_SKIPPABLE = ("planning_docs", "design_docs", "preview", "exploration", "images", "build_plan", "new_documents", "new_batches")
+EXEC_FLOOR = ("scope_check", "integrity", "regression", "risk_verification", "product_screen_verification", "tests", "finalize", "approvals")
+
+
+def contract_scale(c: dict | None) -> str | None:
+    v = (c or {}).get("scale")
+    return str(v).strip().lower() if isinstance(v, str) and v.strip() else None
+
+
+def scale_of(c: dict | None) -> str:
+    return contract_scale(c) or SCALE_DEFAULT
+
+
+def screen_of(target: str) -> str:
+    """화면·상태 ID(SCR-001-ST2)의 화면 ID(SCR-001)."""
+    return str(target).split("-ST")[0]
+
 
 def active_package(project: Path) -> dict | None:
     """/product-change 상태(.ai-workflow/change.json)의 진행 중 변경 패키지(읽기 전용). 없거나 형식 오류면 None/{"invalid": True}."""

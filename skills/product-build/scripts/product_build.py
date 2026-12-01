@@ -49,6 +49,7 @@ from pb_verify import (  # noqa: E402
     batch_scope_files, batch_verdict, code_files, deps_affecting, deps_tree, evaluate, load_run, mentions_in_tests, run_steps, step_summary,
     tracked_files, tree_hash, update_history, pin_evidence,
 )
+import pb_verify as PV  # noqa: E402
 
 SKILL_DIR = Path(__file__).resolve().parent.parent
 
@@ -567,6 +568,16 @@ def cmd_adopt(a) -> None:
     emit(out)
 
 
+def package_state_files(project: Path) -> set[str]:
+    """진행 중(executing) 변경 패키지의 상태·계약 파일: 소유 Skill CLI(/product-change·/product-design)만 쓰는 파일.
+    배치 실행 중 계약 개정(amend-contract·approve-contract)이나 디자인 변경 제출로 바뀌어도 배치 작업과 무관하므로
+    실행 기준 충돌(base_conflict)로 세지 않습니다. 제품 코드·테스트·문서는 포함하지 않습니다(CP-003 제약 C)."""
+    pkg = package_scope(project)
+    if not pkg or pkg["status"] != "executing":
+        return set()
+    return {".ai-workflow/design.json", ".ai-workflow/change.json", f"docs/changes/{pkg['id']}.json", f"docs/changes/{pkg['id']}.md"}
+
+
 def package_authorized_paths(project: Path) -> set[str]:
     """진행 중(executing) 변경 패키지가 승인 범위로 바꾼 보호 경로(읽기 전용 판정):
     기획·계획 제안(snapshot-planning·snapshot-plan)의 해시와 지금 내용이 같은 파일, 제출된 패키지 디자인 변경(awaiting_confirmation)의
@@ -589,7 +600,7 @@ def package_authorized_paths(project: Path) -> set[str]:
         for rel, pair in ((cr.get("submitted") or {}).get("file_transitions") or {}).items():
             if isinstance(pair, list) and len(pair) == 2 and pair[1] and sha_file(project / rel) == pair[1]:
                 ok.add(rel)
-    ok |= {".ai-workflow/design.json", ".ai-workflow/change.json", f"docs/changes/{pkg['id']}.json", f"docs/changes/{pkg['id']}.md"}
+    ok |= package_state_files(project)
     return ok
 
 
@@ -744,6 +755,9 @@ def _guard_now(project: Path, st: dict, b: dict, pb_: dict, prof: dict, since: d
     run = b["run"]
     allow, shared = _scope_of(pb_)
     states = states_now(project, run, _exclude(prof))
+    # 실행 중 계약 개정 등으로 바뀐 패키지 상태·계약 파일은 배치 변경이 아님: 충돌 판정·제출 파일 목록·체크포인트에서 모두 제외(CP-003 제약 C)
+    owned = package_authorized_paths(project)  # 패키지 상태 파일 + 패키지가 승인 범위로 만든 보호 경로(해시 일치만, 재개와 같은 근거)
+    states = {k: v for k, v in states.items() if k not in owned}
     base_cls = classify(project, run, sorted(states), allow, shared)
     cp, prob = load_checkpoint(project, run)
     last = (cp or {}).get("states", {}) if since is None else since
@@ -1100,7 +1114,8 @@ def cmd_resume(a) -> None:
         run.setdefault("failure_history", []).append(fail)
         run["attempts"].setdefault("verify", {"consecutive_failures": 0, "total": 0, "last": None})["consecutive_failures"] = 0
         run["confirmations"].append({"kind": "retry_failed_verify", "note": note, "at": now(), "failure": fail,
-                                     "package_authorized_protected": sorted(p for p in protected if p in allowed)})
+                                     "package_authorized_protected": sorted(p for p in protected if p in allowed),
+                                     "package": (package_scope(project) or {}).get("id")})
         run["failure"] = None
         b["status"] = "verify_failed"
         add_history(st, "batch", "retry_verify", None, f"{bid}: 제출 이후 검증 실패 → 검증 필요로 복구(코드 재개 없음) — {note[:120]}")
@@ -1157,8 +1172,16 @@ def cmd_resume(a) -> None:
         run["failure"] = None
     # 4) 마지막 체크포인트 이후 변경(외부 변경) 확인
     states = states_now(project, run, _exclude(prof))
-    delta = diff_states(cp.get("states", {}), states)
+    # 진행 중 변경 패키지가 승인 범위로 만든 보호 경로(기획·계획 제안 해시, 제출된 패키지 디자인 변경 결과 해시, 패키지 상태 파일)는
+    # 배치 변경이 아님: --reverify·_guard_now와 같은 근거로 제외하고 허용 경로·근거 패키지를 기록합니다. 커밋 여부는 근거가 아닙니다.
+    authorized = package_authorized_paths(project)
+    auth_seen = sorted(p for p in diff_states(cp.get("states", {}), states) if p in authorized)
+    states = {k: v for k, v in states.items() if k not in authorized}
+    delta = diff_states({k: v for k, v in cp.get("states", {}).items() if k not in authorized}, states)
     cls = classify(project, run, delta, *_scope_of(pb_))
+    if auth_seen:
+        run["confirmations"].append({"kind": "package_authorized_protected", "at": now(), "paths": auth_seen,
+                                     "package": (package_scope(project) or {}).get("id")})
     if cls["protected"]:
         block("protected_path_changed", "마지막 체크포인트 이후 보호 경로가 바뀌었습니다. 되돌린 뒤 재개하세요(받아들일 수 없음).", paths=cls["protected"])
     if delta and a.restore_checkpoint != "rebuild":
@@ -1386,7 +1409,8 @@ def cmd_package_finalize(a) -> None:
                 continue
             if (v.get("ui") or {}).get("evidence_digest") != want.get("ui_evidence"):
                 block("package_batch_changed", f"{bid}의 UI 검증 증거가 최종 승인 묶음과 다릅니다.")
-            ui_rec = {"review_id": rv["review_id"], "by": "user(변경 패키지 최종 통합 승인)", "evidence_digest": (v.get("ui") or {}).get("evidence_digest")}
+            ui_rec = {"review_id": rv["review_id"], "by": "user(변경 패키지 최종 통합 승인)", "evidence_digest": (v.get("ui") or {}).get("evidence_digest"),
+                      **({"evidence_digest_scoped": v["ui"]["evidence_digest_scoped"]} if (v.get("ui") or {}).get("evidence_digest_scoped") else {})}
         prev = next((x for x in reversed(b.get("approvals") or []) if x.get("valid")), None)
         if want.get("scope") == "regression_engine" and not prev:
             # 계약 밖 회귀 배치(엔진 영향·공용 파일 재검증)는 기존 승인을 승계만 합니다. 패키지 전 승인 기록이 없던 배치의 첫 승인을 대신하지 않음
@@ -1615,6 +1639,7 @@ def cmd_approve_batch(a, project: Path, st: dict) -> None:
             block("review_mismatch", "사용자가 본 검토 묶음이 현재 상태와 다릅니다(또는 --review 없음). ui-review로 지금 묶음을 다시 보여 주고 승인받으세요.",
                   current_review=rv["review_id"], given=a.review)
         ui_rec = {"review_id": rv["review_id"], "by": a.by.strip(), "evidence_digest": v["ui"].get("evidence_digest"),
+                  **({"evidence_digest_scoped": v["ui"]["evidence_digest_scoped"]} if v["ui"].get("evidence_digest_scoped") else {}),
                   "code": v["ui"].get("code"), "scope_tree": v["scope_tree"], "brief_digest": v["ui"].get("brief_digest"),
                   "ui_plan_sha": v["ui"].get("ui_plan_sha"), "tokens_basis": (v["ui"].get("basis") or {}).get("tokens")}
     b.setdefault("approvals", []).append({"at": now(), "statement": a.note.strip(), "run_id": v["run_id"], "scope_tree": v["scope_tree"],
@@ -1755,7 +1780,24 @@ def cmd_verify(a) -> None:
     if not steps:
         block("no_steps", "프로필에 검증 단계(verify.steps)가 없습니다.")
     avail = {x.strip() for x in (a.available or "").split(",") if x.strip()}
-    run = run_steps(project, prof, a.batch, steps, avail, int(prof["execution"]["step_timeout_seconds"]))
+    rt = PV.runtime_config(project)
+    if rt["errors"]:
+        block("runtime_config_invalid", f"{PV.RUNTIME_REL} 형식 오류(실행 환경 설정 — 계획 승인과 무관)", errors=rt["errors"])
+    interrupted = PV.mark_interrupted(project, a.batch)  # 이전 실행이 중단됐으면 표시만(상태·증거·승인은 그대로, 자동 재실행 없음)
+    share = getattr(a, "share", "") or ""
+    if share and not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", share):
+        block("invalid_share", "--share는 회귀 실행 ID(영문·숫자·._-)입니다.")
+    try:
+        run = run_steps(project, prof, a.batch, steps, avail, int(prof["execution"]["step_timeout_seconds"]),
+                        share_dir=f"{PV.SHARE_REL}/{share}" if share else None)
+    except TimeoutError as e:
+        emit({"ok": False, "error": "environment_busy", "message": f"{e}. 상태는 바뀌지 않았습니다.", "batch": a.batch}, 2)
+    env_failed = [x for x in run["steps"] if x.get("status") == "env_failed"]
+    if env_failed:
+        # 실행 환경 실패(명령 없음·필수 서비스 사전 확인 실패)는 제품 검증 실패가 아님: 배치 상태·검증·승인·재시도 횟수·E3 이력을 바꾸지 않음
+        emit({"ok": False, "error": "environment_failed", "batch": a.batch, "status": b["status"], "run_id": run["run_id"],
+              "steps": {x["name"]: x.get("reason") for x in env_failed},
+              "message": "검증 실행 환경이 준비되지 않았습니다. 기존 검증·승인 상태는 그대로입니다(재시도 횟수에도 넣지 않음). 환경을 복구한 뒤 다시 verify합니다."}, 2)
     hist = st.setdefault("case_history", {})
     update_history(hist, run, run["tree_after"], "probe" if probe else "final")
     mentioned = mentions_in_tests(project, prof)
@@ -1800,31 +1842,24 @@ def cmd_verify(a) -> None:
                     add_history(st, "batch", "regressed", None, f"{oid}: {', '.join(hit)}")
                     regressed[oid] = hit
     out = {"ok": True, "batch": a.batch, "mode": "probe" if probe else "final", "run": {k: summary[k] for k in ("run_id", "valid", "steps")},
-           "acs": ev, "counts": summary["counts"], "regressed_batches": regressed}
+           "acs": ev, "counts": summary["counts"], "regressed_batches": regressed,
+           **({"shared_steps": {x["name"]: x["shared_from"] for x in run["steps"] if x.get("shared_from")}}
+              if any(x.get("shared_from") for x in run["steps"]) else {}),
+           **({"interrupted_runs": interrupted} if interrupted else {})}
     if ui:
         out["ui"] = _ui_compact(ui)
     if pending:
         out["browser"] = "browser_pending"
         out["browser_pending"] = {"steps": pending, "note": "필수 브라우저 검증이 실행되지 않았습니다. 다른 검증이 통과하면 verify는 끝나지만 최종 UI 승인은 막힙니다."}
     limit = prof["execution"]["max_retries"]
-    att = b["run"]["attempts"].setdefault("verify", {"consecutive_failures": 0, "total": 0, "last": None})
+    # 구현 중 확인 실행(probe, 의도적인 실패 우선 테스트 포함)은 최종 검증 재시도 횟수와 따로 셉니다(probe 실패로 배치가 failed가 되지 않음)
+    att = b["run"]["attempts"].setdefault("probe" if probe else "verify", {"consecutive_failures": 0, "total": 0, "last": None})
     att["total"] += 1
     att["last"] = {"at": now(), "run_id": run["run_id"], "ok": ok}
     att["consecutive_failures"] = 0 if ok else att["consecutive_failures"] + 1
     if probe:
         b["run"].setdefault("probes", []).append({k: summary[k] for k in ("run_id", "dir", "digest", "at", "valid", "counts")} | {"ok": ok})
-        out["note"] = "구현 중 확인 실행입니다(배치 상태는 바뀌지 않음). 결과는 실패→통과(E3) 이력에 쓰입니다."
-        if not ok and att["consecutive_failures"] >= limit:
-            g = _guard_now(project, st, b, plan_batch, prof)
-            b["run"]["failure"] = {"at": now(), "step": "verify", "attempts": att["consecutive_failures"], "reason": "검증 연속 실패 한도 초과",
-                                   "reasons": reasons[:10], "run_id": run["run_id"]}
-            write_checkpoint(project, b["run"], b["run"]["tasks"], g["states"], "검증 실패 한도 초과")
-            b["status"] = "failed"
-            release_lock(project, lock["lock_id"])
-            add_history(st, "batch", "failed", None, f"{a.batch}: 검증 연속 {att['consecutive_failures']}회 실패")
-            save_state(project, st)
-            emit(out | {"ok": False, "error": "retry_limit_exceeded", "status": "failed", "reasons": reasons[:20],
-                        "next": "사용자 결정 후 resume --retry-failed --note"}, 2)
+        out["note"] = "구현 중 확인 실행입니다(배치 상태는 바뀌지 않음, 최종 검증 재시도 횟수에 넣지 않음). 결과는 실패→통과(E3) 이력에 쓰입니다."
         heartbeat(project, lock)
     else:
         pbm = plan_batch
@@ -1837,9 +1872,13 @@ def cmd_verify(a) -> None:
                                        "targets": tgt, "design_amendments": len(design_chain_raw(project)),
                                        **({"package": pkg["id"]} if pkg else {})}
         if ui:
+            ui["evidence_digest_scoped"] = UV.scoped_evidence_digest(ui, b["verification"]["scope_tree"])
             b["verification"]["ui"] = ui
         prev_ui = next((x.get("ui") for x in reversed(b.get("approvals") or []) if x.get("valid")), None)
-        same_ui = not ui or (prev_ui is not None and prev_ui.get("evidence_digest") == ui.get("evidence_digest")
+        # 같은 UI 증거: 전체 digest가 같거나, 승인 기록에 배치 범위 digest가 있고 그것이 같음(다른 배치 코드만 바뀐 재검증은 승인 유지)
+        same_ui = not ui or (prev_ui is not None and (prev_ui.get("evidence_digest") == ui.get("evidence_digest")
+                                                      or (prev_ui.get("evidence_digest_scoped") is not None
+                                                          and prev_ui.get("evidence_digest_scoped") == ui.get("evidence_digest_scoped")))
                              and not (ui.get("browser") or {}).get("status") == "browser_pending")
         if ok:  # 승인 근거 증거(실패·통과 쌍)를 일반 이력과 따로 고정(HISTORY_KEEP로 잘려도 유지, 무효화 규칙은 그대로)
             pinned = pin_evidence(hist, ev, run, now())
@@ -1866,6 +1905,88 @@ def cmd_verify(a) -> None:
                            else "원인을 고치려면 resume --batch로 다시 열어 수정 → batch-submit → verify")
     save_state(project, st)
     emit(out, 0 if (ok or probe) else 2)
+
+
+def cmd_progress(a) -> None:
+    """검증 진행 확인(읽기 전용): 실행 중인 검증(배치·단계 n/전체·경과 시간)과 중단된 실행. 상태를 바꾸지 않습니다."""
+    project = project_of(a)
+    runs = PV.running_runs(project)
+    emit({"ok": True, "running": [r for r in runs if r["state"] == "running"], "interrupted": [r for r in runs if r["state"] == "interrupted"],
+          "note": "중단된 실행은 증거로 쓰이지 않았고 배치 상태·승인도 바뀌지 않았습니다. 다음 verify가 INTERRUPTED로 표시합니다(자동 재실행 없음)."})
+
+
+def _evidence_refs(project: Path, st: dict) -> tuple[set[str], set[str]]:
+    """보존해야 할 실행 ID와 내용 주소 사본(blob): 현재 검증·승인·확인 실행·재시도 기록·E3 이력과 고정 증거(pinned)."""
+    runs: set[str] = set()
+    blobs: set[str] = set()
+    for b in (st.get("batches") or {}).values():
+        v = b.get("verification") or {}
+        runs.add(v.get("run_id"))
+        runs |= {x.get("run_id") for x in b.get("approvals") or []}
+        r = b.get("run") or {}
+        runs |= {x.get("run_id") for x in r.get("probes") or []}
+        runs |= {((x or {}).get("last") or {}).get("run_id") for x in (r.get("attempts") or {}).values()}
+        runs.add((r.get("failure") or {}).get("run_id"))
+    for h in (st.get("case_history") or {}).values():
+        recs = list(h.get("records") or []) + [x for pn in h.get("pinned") or [] for x in (pn.get("red"), pn.get("green")) if x]
+        for x in recs:
+            runs.add(x.get("run"))
+            if x.get("test_copy"):
+                blobs.add(x["test_copy"])
+    runs.discard(None)
+    return runs, blobs
+
+
+def cmd_evidence_prune(a) -> None:
+    """대체된 검증 실행 증거 정리(기본: 계획만 보여 줌). 지우지 않는 것: 현재 검증·승인·확인 실행·재시도 기록이 가리키는 실행,
+    E3 이력과 고정 증거(pinned)의 실행·테스트 사본, 그 실행이 공유 결과로 가리키는 다른 실행, 실행 중인 실행. --apply일 때만 지웁니다."""
+    import shutil as _sh
+    project = project_of(a)
+    st = require_state(project)
+    keep_runs, keep_blobs = _evidence_refs(project, st)
+    ev_root = project / PV.EVIDENCE_REL
+    run_dirs = {p.name: p for p in ev_root.glob("*/runs/*") if p.is_dir()}
+    keep_dirs = {run_dirs[r] for r in keep_runs if r in run_dirs}
+    keep_dirs |= {project / r["run_dir"] for r in PV.running_runs(project) if r["state"] == "running"}
+    changed = True
+    while changed:  # 보존 실행이 공유 결과(다른 실행의 리포트·로그)나 사본을 가리키면 그것도 보존
+        changed = False
+        for d in list(keep_dirs):
+            try:
+                body = json.loads((d / "run.json").read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            for stp in body.get("steps") or []:
+                for ref in [stp.get("log"), (stp.get("report") or {}).get("path")] + [c.get("test_copy") for c in stp.get("cases") or []]:
+                    if not ref:
+                        continue
+                    if ref.startswith(PV.BLOBS_REL + "/"):
+                        keep_blobs.add(ref)
+                    m = re.match(rf"{re.escape(PV.EVIDENCE_REL)}/[^/]+/runs/([^/]+)/", ref)
+                    if m and m.group(1) in run_dirs and run_dirs[m.group(1)] not in keep_dirs:
+                        keep_dirs.add(run_dirs[m.group(1)])
+                        changed = True
+
+    def size(p: Path) -> int:
+        return sum(f.stat().st_size for f in p.rglob("*") if f.is_file()) if p.is_dir() else (p.stat().st_size if p.exists() else 0)
+    drop = sorted(d for d in run_dirs.values() if d not in keep_dirs)
+    blob_drop = sorted(p for p in (project / PV.BLOBS_REL).glob("*") if str(p.relative_to(project)) not in keep_blobs)
+    shared_drop = sorted(p for p in (project / PV.SHARE_REL).glob("*") if p.is_dir())
+    total = sum(size(x) for x in drop + blob_drop + shared_drop)
+    kept = sum(size(x) for x in keep_dirs)
+    out = {"ok": True, "applied": bool(a.apply), "remove": {"runs": [str(x.relative_to(project)) for x in drop][:200], "runs_count": len(drop),
+                                                           "blobs": len(blob_drop), "shared_sets": len(shared_drop)},
+           "bytes": {"remove": total, "keep_runs": kept}, "kept_runs": len(keep_dirs)}
+    if a.apply:
+        for x in drop + shared_drop:
+            _sh.rmtree(x, ignore_errors=True)
+        for x in blob_drop:
+            x.unlink(missing_ok=True)
+        add_history(st, "build", "evidence_pruned", None, f"대체된 실행 {len(drop)}개·사본 {len(blob_drop)}개 정리({total} bytes), 보존 {len(keep_dirs)}개")
+        save_state(project, st)
+    else:
+        out["next"] = "목록을 확인한 뒤 evidence-prune --apply로 정리합니다(승인·E3 근거 실행은 대상이 아님)"
+    emit(out)
 
 
 def cmd_ac_report(a) -> None:
@@ -2333,9 +2454,15 @@ def cmd_ui_brief(a) -> None:
     project = project_of(a)
     st, prof, uprof, plan, dinfo = _ui_batch(project, a.batch)
     umap = U.load_map(project)
-    brief = U.build_brief(project, st, plan, a.batch, prof, uprof, dinfo, load_model(project), umap)
     rel = U.ui_rel(a.batch, "brief.json")
     old = U.read_json(project, rel)
+    model = load_model(project)
+    brief = U.build_brief(project, st, plan, a.batch, prof, uprof, dinfo, model, umap, legacy_sources=False)
+    if U.stored_brief_legacy(project, a.batch):
+        # 이전 형식 Brief: 내용이 그대로면 이전 형식을 유지(UI Plan 재검증을 만들지 않음), 바뀌었으면 화면 단위 원천 해시로 새로 만듦
+        lb = U.build_brief(project, st, plan, a.batch, prof, uprof, dinfo, model, umap, legacy_sources=True)
+        if (old or {}).get("digest") == lb["digest"]:
+            brief = lb
     U.write_json(project, rel, brief)
     skel = U.plan_skeleton(brief)
     out = {"ok": True, "brief": rel, "digest": brief["digest"], "changed": (old or {}).get("digest") != brief["digest"],
@@ -2924,7 +3051,10 @@ def main() -> None:
     s = add("package-finalize", cmd_package_finalize); s.add_argument("--package", required=True)
     s = add("verify", cmd_verify); s.add_argument("--batch", required=True); s.add_argument("--lock"); s.add_argument("--available", default="")
     s.add_argument("--steps", default="")
+    s.add_argument("--share", default="")  # 같은 회귀 실행 ID(/product-change regression이 넘김): runtime.toml [share] 단계 결과 공유
     s = add("ac-report", cmd_ac_report); s.add_argument("--batch")
+    add("progress", cmd_progress)
+    s = add("evidence-prune", cmd_evidence_prune); s.add_argument("--apply", action="store_true")
     add("impact", cmd_impact)
     s = add("ledger", cmd_ledger); s.add_argument("action", choices=("list", "add", "sync", "dismiss")); s.add_argument("--type", choices=tuple(L.TYPES))
     s.add_argument("--status"); s.add_argument("--batch"); s.add_argument("--title", default=""); s.add_argument("--desc", default="")

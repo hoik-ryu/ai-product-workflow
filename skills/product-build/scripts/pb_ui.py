@@ -640,7 +640,32 @@ def screen_brief(sid: str, info: dict, acs_here: list[dict], prio: str | None) -
     }
 
 
-def build_brief(project: Path, st: dict, plan: dict, bid: str, prof: dict, uprof: dict, dinfo: dict, model: dict, umap: dict | None) -> dict:
+SOURCES_SCOPE = "screen-v1"
+
+
+def stored_brief_legacy(project: Path, bid: str) -> bool:
+    """저장된 Brief가 이전 형식(원천 문서 전체 해시)인지. 이전 형식이면 같은 방식으로 계산해 기존 Brief·UI Plan 검증을 낡게 하지 않습니다."""
+    stored = read_json(project, ui_rel(bid, "brief.json"))
+    return bool(stored) and "sources_scope" not in stored
+
+
+def scoped_sources(project: Path, plan: dict, bid: str, screens: list[str], sinfo: dict) -> dict:
+    """화면·실제 의존 범위 단위 원천 해시: 02는 이 배치 화면(소유·touches) 블록만, 05는 이 화면·이 배치 AC를 적은 줄만,
+    구현 계획은 이 배치와 선행 배치 정의만. 다른 화면·배치만 바뀌면 이 배치의 Brief가 낡지 않습니다(04·07·대응표·테마는 전체 해시 그대로)."""
+    bs = batches_by_id(plan)
+    b = bs[bid]
+    keys = set(screens) | set(b.get("acs") or [])
+    trace = (project / TRACE_FILE).read_text(encoding="utf-8") if (project / TRACE_FILE).is_file() else ""
+    out = {f"{SCREENS_FILE}#screens": digest({x: (sinfo.get(x) or {}).get("block") for x in sorted(screens)}),
+           f"{TRACE_FILE}#rows": digest([ln for ln in trace.splitlines() if any(re.search(rf"(?<![\w-]){re.escape(k)}(?![\d])", ln) for k in keys)]),
+           f"{PLAN_JSON_REL}#batches": digest({x: bs.get(x) for x in [bid] + dep_closure(plan, bid)})}
+    for rel in (UISYS_FILE, DD_FILE, UI_MAP_REL):
+        out[rel] = sha_file(project / rel)
+    return out
+
+
+def build_brief(project: Path, st: dict, plan: dict, bid: str, prof: dict, uprof: dict, dinfo: dict, model: dict, umap: dict | None,
+                legacy_sources: bool | None = None) -> dict:
     bs = batches_by_id(plan)
     b = bs[bid]
     sinfo = screen_info(project)
@@ -715,7 +740,11 @@ def build_brief(project: Path, st: dict, plan: dict, bid: str, prof: dict, uprof
     data_tasks = [t for t in b.get("tasks") or [] if t.get("layer") in ("api", "be", "db")]
     providers = [{"batch": d, "tasks": [t for t in bs[d].get("tasks") or [] if t.get("layer") in ("api", "be")]} for d in deps]
     contract = uprof.get("api_contract") or ""
-    sources = {rel: sha_file(project / rel) for rel in (SCREENS_FILE, UISYS_FILE, TRACE_FILE, DD_FILE, PLAN_JSON_REL, UI_MAP_REL)}
+    legacy = stored_brief_legacy(project, bid) if legacy_sources is None else legacy_sources
+    if legacy:
+        sources = {rel: sha_file(project / rel) for rel in (SCREENS_FILE, UISYS_FILE, TRACE_FILE, DD_FILE, PLAN_JSON_REL, UI_MAP_REL)}
+    else:
+        sources = scoped_sources(project, plan, bid, list(screens) + [x for x in (b.get("touches") or []) if x in sinfo], sinfo)
     if tsource.startswith("theme:"):
         sources[tsource[6:]] = sha_file(project / tsource[6:])
     brief = {
@@ -739,12 +768,45 @@ def build_brief(project: Path, st: dict, plan: dict, bid: str, prof: dict, uprof
         ],
         "sources": sources, "warnings": warnings,
     }
+    if not legacy:
+        brief["sources_scope"] = SOURCES_SCOPE
     brief["layout"] = layout_info(project, list(screens), approved)
     brief["design_sources"] = GD.brief_sources(project, list(screens))  # EX6: 공식 근거(승인 VD·권리 확인 자산), 탐색 선택은 출처로만
     if b.get("touches"):  # touches가 있는 배치만(소유 화면만 있는 배치의 Brief는 이전과 같음)
         brief["touched"] = touched_info(project, plan, b, sinfo, acst, model, batch_acs, vds, targets, warnings)
+    vb = visual_basis_info(project, list(screens) + list(touches))
+    if vb:  # 시각 기준이 제품 구현인 화면이 있을 때만(없으면 Brief는 이전과 같음)
+        brief["visual_basis"] = vb
     brief["digest"] = brief_digest(brief)
     return brief
+
+
+def visual_basis_info(project: Path, screens: list[str]) -> dict | None:
+    """화면별 현재 시각 기준(읽기 전용). Direct 변경으로 시각 기준이 '승인 문서 + 검증된 제품 구현'으로 옮겨진 화면(source: product)과
+    진행 중 Direct 변경 패키지의 화면(source: product_pending)은 design-preview가 낡은 참고입니다 — 프리뷰를 시각 기준(visual_ref)으로 쓰지 않습니다.
+    Brief digest에서 뺍니다(공식화로 기준이 옮겨져도 이미 검증된 Brief·UI Plan이 낡지 않게). UI Plan 검증은 매번 지금 값으로 다시 계산합니다."""
+    try:
+        import pd_change as PCH  # noqa: PLC0415
+        from pd_core import active_package, contract_design_path  # noqa: PLC0415
+        st = json.loads((project / ".ai-workflow/design.json").read_text(encoding="utf-8"))
+        vb = PCH.visual_basis(st)
+    except (OSError, ValueError, ImportError):
+        return None
+    pk = active_package(project) or {}
+    c = ((pk.get("contract") or {}).get("scope")) or {}
+    pending = {str(x).split("-ST")[0] for x in ((c.get("design") or {}).get("screens") or [])} \
+        if not pk.get("invalid") and contract_design_path(c) == "direct" else set()
+    out = {}
+    for sid in screens:
+        hits = PCH.basis_for_screen(vb, sid)
+        if hits:
+            out[sid] = {"source": "product", "entries": [{k: h.get(k) for k in ("target", "package", "amendment", "batch", "run_id", "states")} for h in hits]}
+        elif sid in pending:
+            out[sid] = {"source": "product_pending", "package": pk.get("id")}
+    if not out:
+        return None
+    return {"screens": out, "note": "이 화면들의 시각 기준은 승인 디자인 문서(02·04·07)와 디자인 시스템(토큰·공통 컴포넌트), 검증된 제품 구현입니다. "
+                                    "design-preview의 해당 화면은 낡은 참고이며 시각 기준(visual_ref)으로 쓸 수 없습니다(preview_superseded)."}
 
 
 # ---------------------------------------------------------------- touches 화면(M3 P1): 소유하지 않지만 이 배치가 바꾸는 화면
@@ -810,7 +872,7 @@ LAYOUT_NOTE = ("승인된 02 '레이아웃'·04 '공통 패턴' 원문과 승인
 def brief_digest(brief: dict) -> str:
     """Brief 내용 digest. layout(원문 전달)은 제외합니다: 원문 파일(02·04)의 해시가 sources에 있어 바뀌면 digest가 바뀌고,
     기존 Brief·UI Plan 검증 기록의 digest도 그대로 유지됩니다. layout 자체의 무결성은 layout.digest로 확인합니다."""
-    return digest({k: v for k, v in brief.items() if k not in ("digest", "layout", "touched")})
+    return digest({k: v for k, v in brief.items() if k not in ("digest", "layout", "touched", "visual_basis")})
 
 
 def brief_intact(brief: dict) -> bool:
@@ -1026,6 +1088,30 @@ def similar_mapped(part: str, mapped_exports: dict) -> list[str]:
                   and re.search(rf"{re.escape(e)}(?![a-z0-9])", part or ""))
 
 
+def superseded_preview_refs(brief: dict) -> dict[str, list[str]]:
+    """시각 기준이 제품 구현인 화면 → 그 화면의 프리뷰 파일(visual_ref로 쓰면 안 됨)."""
+    out = {}
+    for sid in (((brief.get("visual_basis") or {}).get("screens")) or {}):
+        pr = ((brief.get("screens") or {}).get(sid) or {}).get("preview_reference") or {}
+        out[sid] = [pr.get("file")] if pr.get("file") else []
+    return out
+
+
+def _visual_refs(obj, where: str = ""):
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            w = f"{where}.{k}" if where else k
+            if k == "visual_ref":
+                for x in (v if isinstance(v, list) else [v]):
+                    if isinstance(x, str) and PREVIEW_DIR in x:
+                        yield w, x
+            else:
+                yield from _visual_refs(v, w)
+    elif isinstance(obj, list):
+        for i, v in enumerate(obj):
+            yield from _visual_refs(v, f"{where}[{i}]")
+
+
 def validate_ui_plan(project: Path, uplan: dict, brief_now: dict, plan: dict, bid: str, umap: dict | None, uprof: dict,
                      ledger_ids: set[str] | dict, legacy: bool = False) -> dict:
     """ledger_ids: 원장 ID 집합 또는 {ID: 항목}. cmp_exclusions·touched exempt의 결정 상태 확인에는 항목이 필요합니다.
@@ -1046,6 +1132,12 @@ def validate_ui_plan(project: Path, uplan: dict, brief_now: dict, plan: dict, bi
         err("ui_plan_format", f"batch가 {bid}가 아닙니다")
     if uplan.get("brief_digest") != brief_now["digest"]:
         err("brief_stale", "UI Plan이 현재 UI Brief(승인 문서·계획·대응표 기준)와 다른 Brief를 기준으로 합니다. ui-brief를 다시 받고 계획을 확인하세요")
+    superseded = superseded_preview_refs(brief_now)
+    for where, ref in _visual_refs(uplan):
+        hit = sorted(sid for sid, files in superseded.items() if sid in ref or any(f and f in ref for f in files))
+        if hit:
+            err("preview_superseded", f"{where}: {', '.join(hit)}의 시각 기준은 제품 구현(Direct 변경)입니다. 낡은 design-preview를 시각 기준으로 쓸 수 없습니다"
+                                      "(승인 문서·디자인 시스템·현재 제품 화면 기준)")
     pv_err, pv_warn = preview_findings(uplan)
     for where in pv_err:
         err("preview_reuse", f"{where}: design-preview/ 경로를 제품 코드 입력으로 쓰거나 재사용하도록 지시할 수 없습니다(시각 참고는 visual_ref에만)")

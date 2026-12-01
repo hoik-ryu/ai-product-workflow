@@ -292,6 +292,18 @@ def tests(root: Path) -> None:
     check("E10c 한도 초과 후 추가 시도 불가(무한 재시도 없음)", code == 2 and out.get("error") == "not_running", out)
     code, out = pb(A, "resume")
     check("E10d 사용자 결정 없이 재시도 재개 불가", code == 2 and out.get("error") == "failed_needs_decision", out)
+    # (재개) 체크포인트 이후 보호 경로 변경: 승인 근거(진행 중 변경 패키지의 승인 범위 해시)가 없으면 커밋 여부와 관계없이 차단
+    write(A, "design-explore/V9/note.md", "탐색 메모\n")
+    code, out = pb(A, "resume", "--retry-failed", "--note", "사용자 결정: 확인")
+    check("E10g 미커밋 보호 경로 변경 → 재개 차단", code == 2 and out.get("error") == "protected_path_changed"
+          and "design-explore/V9/note.md" in out.get("paths", []), out)
+    G(A, "add", "design-explore/V9/note.md")
+    G(A, "commit", "-qm", "탐색 메모(사용자 커밋)")
+    code, out = pb(A, "resume", "--retry-failed", "--note", "사용자 결정: 확인")
+    check("E10h 승인 근거 없는 보호 경로 변경은 커밋돼도 재개 차단(커밋 여부는 승인 근거가 아님)", code == 2
+          and out.get("error") == "protected_path_changed" and "design-explore/V9/note.md" in out.get("paths", []), out)
+    G(A, "rm", "-q", "design-explore/V9/note.md")
+    G(A, "commit", "-qm", "탐색 메모 삭제(사용자 커밋)")
     code, out = pb(A, "resume", "--retry-failed", "--note", "사용자 결정: 플래그 파일 경로를 고쳐 다시 시도")
     lock2b = out.get("lock_id")
     write(A, "src/reservations/cancel.py", "def cancel(r):\n    return None\n")

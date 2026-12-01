@@ -66,6 +66,12 @@ def units() -> None:
            "docs/planning/05-acceptance-criteria.md": "## US-014: 청백전 만들기\n### AC-134: 삭제\n- 준비 중만\n### AC-166: 진행 예정 삭제\n- 이력 없음\n"}
     new = {"docs/planning/03-user-stories.md": "### US-014: 청백전 만들기\n- 스토리 본문\n",
            "docs/planning/05-acceptance-criteria.md": "## US-014: 청백전 만들기\n### AC-134: 삭제\n- 준비 중·진행 예정\n### AC-166: 진행 예정 삭제\n- 이력 없음\n"}
+    # (CP-003) 최종 묶음: Design Direction의 VD 블록 변경·추가는 바뀐 단위(디자인 ID 규칙은 VD를 세지 않음), 다른 VD는 그대로
+    dd07_old = "## 3. 시각 결정\n### VD-054: 점수판\n- 결정: a\n### VD-058: 월계수\n- 관련: SCR-111\n## 4. 정책 값\n- x\n"
+    dd07_new = ("## 3. 시각 결정\n### VD-054: 점수판\n- 결정: a\n- (CP) 상세 조정\n### VD-058: 월계수\n- 관련: SCR-111\n"
+                "### VD-087: 마이페이지\n- 결정: 카드형\n## 4. 정책 값\n- x 바뀜\n")
+    check("U13 VD 블록 변경·추가만 바뀐 단위로 셈(내용 같은 VD·VD 밖 절 변경은 제외)",
+          PC.vd_changed(dd07_old, dd07_new) == {"VD-054", "VD-087"}, PC.vd_changed(dd07_old, dd07_new))
     dd = G.planning_diff(old, new)
     check("U1 하위 AC만 바뀌면 상위 `## US` 그룹 제목은 바뀐 것으로 세지 않음(CP-002 r4 재승인 원인)", dd["modified"] == ["AC-134"], dd)
     new2 = dict(new, **{"docs/planning/03-user-stories.md": "### US-014: 청백전 만들기\n- 스토리 본문(수정)\n"})
@@ -448,6 +454,43 @@ def n7_move_and_tech_amend(d, root):
     P.BCcommit(d, f"{pid} (user)")
 
 
+def n8_amend_during_run(d, root):
+    """(CP-003 제약 C) 배치 실행 중 계약 개정 → 엔진이 갱신한 패키지 상태·계약 파일은 task-done·batch-submit을 막지 않음.
+    예외는 그 파일들뿐: 시작 때 미커밋이던 범위 밖 사용자 파일이 실행 중 바뀌면 여전히 base_conflict."""
+    asks = P.Asks()
+    (d / "notes").mkdir(exist_ok=True)
+    memo = d / "notes/n8.md"
+    memo.write_text("사용자 메모(배치 시작 전)\n")
+    kw = dict(build={"rework": ["B2"], "regression": []}, files=["src/round/**", "tests/test_round.py"])
+    pid, op = open_approve(d, root, asks, "n8", "대진 보조 함수 주석 정리(동작 불변)", **kw)
+    code, out = pb(d, "batch-start", "--batch", "B2", "--owner", "t")
+    assert code == 0, out
+    lock = out["lock_id"]
+    rnd = d / "src/round/round.py"
+    rnd.write_text(rnd.read_text() + "# 주석 정리\n")
+    c2 = contract(root, "n8b", "대진 보조 함수 주석 정리(동작 불변)", verification=["엔진 기본 검증", "실행 중 개정 확인"], **kw)
+    code, am = pc(d, "amend-contract", "--id", pid, "--contract", c2, "--reason", "검증 항목 추가")
+    # 범위 밖 사용자 파일이 실행 중 바뀌면 계속 막힘(예외 범위가 넓지 않음)
+    memo.write_text("사용자 메모(실행 중 수정)\n")
+    tasks = [x for x, s in bstate(d)["batches"]["B2"]["run"]["tasks"].items() if s["status"] != "done"]
+    c_user, o_user = pb(d, "task-done", "--batch", "B2", "--task", tasks[0], "--lock", lock)
+    memo.write_text("사용자 메모(배치 시작 전)\n")
+    codes = [pb(d, "task-done", "--batch", "B2", "--task", x, "--lock", lock) for x in tasks]
+    check("N11a 실행 중 기술적 계약 개정(승계) 뒤 패키지 상태·계약 파일 변경은 task-done을 막지 않음(확인 문장 없음)",
+          code == 0 and am.get("approval_carried") and all(c == 0 for c, _ in codes), (am, codes))
+    check("N11b 시작 때 미커밋이던 범위 밖 사용자 파일이 실행 중 바뀌면 여전히 base_conflict(예외는 패키지 상태·계약 파일만)",
+          c_user != 0 and o_user.get("error") == "base_conflict" and o_user.get("paths") == ["notes/n8.md"], o_user)
+    P.ok(pb, d, "batch-submit", "--batch", "B2", "--lock", lock)
+    P.ok(pb, d, "verify", "--batch", "B2")
+    code, out, sf, reg = finish(d, pid, asks)
+    ok_, why = post_ok(d)
+    check("N11c 실행 중 개정이 있어도 사용자 승인 2회로 완료, 사용자 메모 보존, 완료 후 정상",
+          code == 0 and asks.n == 2 and memo.read_text() == "사용자 메모(배치 시작 전)\n" and ok_, (out, asks.log, why))
+    EVIDENCE["asks"]["N11"] = asks.n
+    shutil.rmtree(d / "notes")
+    P.BCcommit(d, f"{pid} (user)")
+
+
 def n10_evidence(d):
     b = bstate(d)
     code, out = pb(d, "check")
@@ -557,7 +600,8 @@ def main() -> int:
         return 0
     P.ok(pc, d, "enable", "--confirm", "--note", "변경 패키지 기능을 켭니다(시뮬레이션)")
     P.BCcommit(d, "enable change packages (user)")
-    for fn in (n1_single, n2_shared_css, n3_shared_component, n4_policy, n5_feature, n6_uncommitted, n7_move_and_tech_amend):
+    for fn in (n1_single, n2_shared_css, n3_shared_component, n4_policy, n5_feature, n6_uncommitted, n7_move_and_tech_amend,
+               n8_amend_during_run):
         fn(d, root)
     n10_evidence(d)
     blocked(d, root)

@@ -21,8 +21,10 @@
   approve-final   2차 사용자 승인(--note 원문). 묶음 digest가 그대로일 때만
   finalize        각 Skill에 공식 기록(멱등, 중단 후 다시 실행 = resume)
   resume          다음 할 일 안내 또는 finalize 이어서
+                  resume --reopen: 최종 승인 대기 패키지를 실행 상태로 되돌림(제출 묶음은 final_history에 보존, 승인 아님)
   abandon         패키지 취소(--restore: 안전할 때만 범위 파일 복원, 기존 미커밋 작업 보존)
   status / gate   상태 / 공식 빌드·배포 게이트(진행 중·finalize 중 패키지가 있으면 종료 2)
+                  gate --deploy: 실제 배포 직전 — 배포 대상 배치의 필수 검증 누락(미검증·browser_pending)도 종료 2
 
 모든 출력은 JSON, 차단 시 종료 코드 2.
 """
@@ -48,6 +50,8 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import pc_graph as G  # noqa: E402
 from pd_core import PLANNING_FILES, DISCOVERY_FILE, required_risk_tags, risk_tags, sha256_bytes, sha256_file, workflow_of  # noqa: E402
+from pd_core import DESIGN_PATHS, SCREENS_FILE, contract_design_path, design_path_of, screen_of  # noqa: E402
+from pd_core import EXEC_FLOOR, EXEC_SKIPPABLE, SCALE_RANK, SCALES, contract_scale, scale_of  # noqa: E402
 
 ENGINE_SKILLS = HERE.parent.parent
 PS = ENGINE_SKILLS / "product-start/scripts/ps_state.py"
@@ -269,6 +273,18 @@ def load_contract(path: Path) -> dict:
                                 "tests": {"remove": [], "modify": [], "add": []}, "risky_ops": [], "verification": []})
     if not str(c.get("purpose") or "").strip():
         raise Blocked("invalid_contract", "변경 목적(purpose)이 비어 있습니다.")
+    d = c.get("design") if isinstance(c.get("design"), dict) else {}
+    if "path" in d and contract_design_path(c) not in DESIGN_PATHS:
+        raise Blocked("invalid_contract", f"design.path는 {', '.join(DESIGN_PATHS)} 중 하나입니다(적지 않으면 preview).", value=d.get("path"))
+    if "preview_resync" in d and not isinstance(d.get("preview_resync"), list):
+        raise Blocked("invalid_contract", "design.preview_resync는 화면 ID 목록입니다.")
+    if "scale" in c and contract_scale(c) not in SCALES:
+        raise Blocked("invalid_contract", f"scale은 {', '.join(SCALES)} 중 하나입니다(적지 않으면 standard).", value=c.get("scale"))
+    ex = c.get("execution")
+    if ex is not None and not (isinstance(ex, dict) and isinstance(ex.get("skip", []), list) and isinstance(ex.get("reuse", []), list)
+                               and all(isinstance(x, dict) and x.get("item") for x in ex.get("skip", []))):
+        raise Blocked("invalid_contract", 'execution은 {"skip": [{"item": "<항목>", "reason": "<근거>"}], "reuse": ["<재사용 산출물>"]} 형식입니다.',
+                      items=list(EXEC_SKIPPABLE))
     return c
 
 
@@ -282,7 +298,8 @@ def render_contract(pid: str, c: dict, rev: int, imp: dict, gaps: dict) -> str:
              f"- 영향 단계: {', '.join(imp['stages_affected']) or '없음'} / 승계(영향 없음): {', '.join(imp['stages_inherited']) or '없음'}",
              f"- 영향 배치: {', '.join(imp['batches']) or '없음'}", f"- 프리뷰 파일: {', '.join(imp['preview_files']) or '없음'}",
              *[f"- 범위 확대: {w}" for w in imp["widened"]], "",
-             "## 디자인 변경 범위", f"- 단위: {', '.join(c['design'].get('units') or []) or '없음'}", f"- 화면: {', '.join(c['design'].get('screens') or []) or '없음'}", "",
+             "## 디자인 변경 범위", f"- 단위: {', '.join(c['design'].get('units') or []) or '없음'}", f"- 화면: {', '.join(c['design'].get('screens') or []) or '없음'}",
+             *design_path_lines(c), *scale_lines(c), "",
              "## 구현 범위", f"- 재작업 배치: {', '.join(c['build'].get('rework') or []) or '없음'}", f"- 회귀만: {', '.join(c['build'].get('regression') or []) or '없음'}",
              f"- 허용 파일: {', '.join(c['files']) or '없음'}", "", "## DB·API", f"- 마이그레이션: {', '.join(c['db_api'].get('migrations') or []) or '없음'}",
              f"- API: {json.dumps(c['db_api'].get('api') or {}, ensure_ascii=False)}", "",
@@ -308,6 +325,333 @@ def render_contract(pid: str, c: dict, rev: int, imp: dict, gaps: dict) -> str:
 
 
 project_for_render: list = []  # render_contract가 위험 경고를 계산할 프로젝트(명령 진입 시 설정)
+
+
+# ================================================================ 디자인 실행 경로(변경 유형과 별개)
+PATH_LABEL = {"direct": "Direct — 기존 디자인 시스템으로 제품 코드에 바로 반영, 제품 화면 실측(프리뷰 수정·빌드·실측 없음)",
+              "preview": "Preview — design-preview 구현 → 영향 화면 실측",
+              "exploration": "Exploration — 디자인 탐색 후 Preview 경로"}
+
+
+def design_path_lines(c: dict) -> list[str]:
+    if not has_design_scope(c) and not contract_design_path(c):
+        return []
+    path = design_path_of(c)
+    out = [f"- 디자인 실행 경로: {PATH_LABEL[path]}" + ("" if contract_design_path(c) else " (계약에 적지 않음 → 기존 동작)")]
+    reason = str(c["design"].get("path_reason") or "").strip()
+    if reason:
+        out.append(f"- 경로 판단 근거: {reason}")
+    if path == "direct":
+        out += ["- 생략: design-preview 수정·빌드·실측, 디자인 탐색·이미지 생성·시안 비교",
+                "- 유지: 필요한 디자인 문서 수정·정합성, 제품 화면 실측(영향 화면·상태 브라우저 E2), 토큰·공통 컴포넌트 검사, 계약 범위 검사, 영향 배치 회귀",
+                "- 최종 승인 후 이 화면들의 시각 기준은 승인 문서 + 검증된 제품 구현으로 옮겨집니다(기존 프리뷰는 낡은 참고로 표시, 삭제하지 않음)"]
+    if c["design"].get("preview_resync"):
+        out.append(f"- 프리뷰 재동기화(시각 기준을 다시 프리뷰로): {', '.join(c['design']['preview_resync'])}")
+    return out
+
+
+def has_design_scope(c: dict) -> bool:
+    d = c.get("design") or {}
+    return bool(d.get("units") or d.get("screens") or d.get("files"))
+
+
+def build_profile_has_browser(project: Path) -> bool:
+    """구현 프로필에 브라우저 검증 단계(report.format = pb-ui)가 있는지(읽기 전용) — 제품 화면을 실측할 수단."""
+    import tomllib  # noqa: PLC0415
+    p = project / "docs/build/build-profile.toml"
+    try:
+        prof = tomllib.loads(p.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    return any(((s.get("report") or {}).get("format")) == "pb-ui" for s in ((prof.get("verify") or {}).get("steps") or []) if isinstance(s, dict))
+
+
+def plan_screen_batches(project: Path) -> dict[str, list[str]]:
+    """구현 계획의 화면 → 그 화면을 소유(screens)하거나 바꾸는(touches) 배치."""
+    try:
+        plan = json.loads((project / PLAN_FILES[0]).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    out: dict[str, list[str]] = {}
+    for b in plan.get("batches") or []:
+        for sid in list(b.get("screens") or []) + list(b.get("touches") or []):
+            out.setdefault(sid, []).append(b["id"])
+    return out
+
+
+def existing_screens(project: Path) -> set[str]:
+    p = project / SCREENS_FILE
+    return set(re.findall(r"^##\s+(SCR-\d{3})\b", p.read_text(encoding="utf-8"), re.M)) if p.is_file() else set()
+
+
+def design_path_assessment(project: Path | None, c: dict, imp: dict) -> dict | None:
+    """디자인 실행 경로의 적합성(결정적 사실만). direct를 막는 사실(direct_blockers)이 있으면 direct 계약은 승인할 수 없습니다(gaps.design_path).
+    새 디자인 방향·시안 비교가 필요한지(exploration)와 사용자 의사(프리뷰·이미지 생성 원치 않음)는 AI가 요청에서 판단해 계약에 적습니다."""
+    d = c.get("design") or {}
+    if not (has_design_scope(c) or imp.get("stages_affected") or contract_design_path(c)):
+        return None
+    blockers = []
+    if "tokens" in (d.get("units") or []):
+        blockers.append("전역 토큰·테마 변경(design.units: tokens)은 기존 디자인 시스템 밖입니다")
+    screens = sorted({screen_of(x) for x in d.get("screens") or []})
+    if not screens:
+        blockers.append("바꿀 화면(design.screens)이 없습니다 — direct는 제품 화면 실측 대상이 있어야 합니다")
+    if project is not None:
+        known = existing_screens(project)
+        new_scr = sorted({x for x in screens + [i for i in (c["ids"].get("add") or []) if str(i).startswith("SCR-")] if x not in known})
+        if new_scr:
+            blockers.append(f"새 화면 {new_scr} — 신규 화면 구성은 preview 경로입니다")
+        if screens and not build_profile_has_browser(project):
+            blockers.append("구현 프로필에 브라우저 검증 단계(report.format = \"pb-ui\")가 없어 제품 화면을 실측할 수 없습니다")
+        owners = plan_screen_batches(project)
+        unbuilt = [x for x in screens if x in known and not owners.get(x)]
+        if unbuilt:
+            blockers.append(f"구현 배치가 없는 화면 {unbuilt} — 제품 화면에서 검증할 수 없습니다")
+    resync_bad = []
+    rs = [screen_of(x) for x in d.get("preview_resync") or []]
+    if rs and design_path_of(c) == "direct":
+        resync_bad.append("design.preview_resync는 preview·exploration 경로에서만 씁니다(direct는 프리뷰를 고치지 않음)")
+    elif rs and set(rs) - set(screens):
+        resync_bad.append(f"design.preview_resync 화면 {sorted(set(rs) - set(screens))}이 design.screens에 없습니다")
+    out = {"declared": contract_design_path(c), "effective": design_path_of(c), "recommended": "preview" if blockers else "direct",
+           "direct_eligible": not blockers, "direct_blockers": blockers, "contract_problems": resync_bad}
+    if any("브라우저 검증 단계" in b for b in blockers):
+        out["direct_unavailable"] = DIRECT_SETUP_GUIDE | {"after_setup": "브라우저 단계만이 막는 사실이면 설정·계획 재승인 후 direct 가능"
+                                                          + ("" if len(blockers) == 1 else f"(그 밖에 막는 사실: {[b for b in blockers if '브라우저 검증 단계' not in b]})")}
+    return out
+
+
+DIRECT_SETUP_GUIDE = {
+    "cause": "구현 프로필(docs/build/build-profile.toml)에 브라우저 검증 단계(report.format = \"pb-ui\")가 없어 제품 화면을 실측할 수 없습니다",
+    "required_change": "[[verify.steps]] stage = \"browser\", requires = [\"browser\"], report = { format = \"pb-ui\", file = \"ui.json\" } 단계를 추가하고 "
+                       "프로젝트 브라우저 어댑터(예: 엔진 skills/product-build/templates/ui-adapters/)를 연결합니다. UI 배치는 [ui] 설정이 필요합니다",
+    "approval": "build-profile.toml은 구현 계획 승인 입력입니다. /product-build에서 plan-validate → submit plan → 사용자 승인(approve plan --note)으로 "
+                "계획을 다시 승인합니다(변경 패키지를 시작하기 전에, 계획 승인 상태를 우회하지 않음). 어댑터 설치는 사용자 결정입니다",
+    "fallback": "설정할 수 없으면 preview 경로(프리뷰 구현·실측)를 씁니다. 승인된 화면 명세에 이미 있는 디자인으로 맞추는 수정이면 Type A(/product-build)입니다",
+}
+
+
+def design_path_gaps(project: Path | None, c: dict, imp: dict) -> list[str]:
+    a = design_path_assessment(project, c, imp)
+    if not a:
+        return []
+    return (a["direct_blockers"] if a["effective"] == "direct" else []) + a["contract_problems"]
+
+
+# ================================================================ 작업 규모와 실행 계획(변경 유형·디자인 실행 경로·위험도와 별개)
+EXEC_LABEL = {"planning_docs": "기획 문서 개정(snapshot-planning)", "design_docs": "디자인 문서(SCR·VD 등) 수정", "preview": "design-preview 구현·실측",
+              "exploration": "디자인 탐색(design-explore·시안 비교)", "images": "이미지·자산 생성·교체", "build_plan": "구현 계획 개정(snapshot-plan)",
+              "new_documents": "새 문서 파일 생성", "new_batches": "새 구현 배치", "design_change": "패키지 디자인 변경(change open --package → verify → submit)",
+              "rework": "재작업 배치 구현·verify", "scope_check": "계약 범위 검사(check·최종 묶음)", "integrity": "승인·해시 무결성",
+              "regression": "영향 배치 회귀(regression)", "risk_verification": "위험 태그 검증(계획 위험 배치 정책·계약 검증 기준)",
+              "product_screen_verification": "Direct 제품 화면 실측(브라우저 E2)", "tests": "기존 테스트 보호(삭제·완화 금지)",
+              "finalize": "finalize 정합성", "approvals": "사용자 승인 2회(계약·최종) + 실질 개정 재승인"}
+LIGHT_IMPLIED_SKIPS = {"new_documents": "Light: 기존 문서 부분 수정만(새 문서를 만들지 않음)",
+                       "new_batches": "Light: 기존 구현 계획·배치 재사용(새 배치 없음)",
+                       "exploration": "Light: 디자인 탐색 생략",
+                       "images": "Light: 이미지 생성 생략"}
+
+
+def scale_lines(c: dict) -> list[str]:
+    if not contract_scale(c):
+        return []
+    out = [f"- 작업 규모: {scale_of(c)}"]
+    reason = str(c.get("scale_reason") or "").strip()
+    if reason:
+        out.append(f"- 규모 판단 근거: {reason}")
+    for x in (c.get("execution") or {}).get("skip") or []:
+        out.append(f"- 생략: {EXEC_LABEL.get(x.get('item'), x.get('item'))} — {x.get('reason') or '(근거 없음)'}")
+    for x in (c.get("execution") or {}).get("reuse") or []:
+        out.append(f"- 재사용: {x}")
+    return out
+
+
+def scale_assessment(project: Path | None, c: dict, imp: dict) -> dict:
+    """작업 규모의 결정적 일관성(규모 자체는 AI가 요청·프로젝트 상태로 판단해 계약에 적음 — 화면·파일·배치 수로 정하지 않음).
+    light_blockers: Light의 기본 실행 수준(기존 문서 부분 수정·기존 계획 재사용·탐색 생략)과 맞지 않는 사실. 위험 태그·Type E는 막는 사실이 아닙니다
+    (위험은 규모와 별개로 필수 검증을 강화)."""
+    d = c.get("design") or {}
+    db = c.get("db_api") or {}
+    blockers = []
+    if "tokens" in (d.get("units") or []):
+        blockers.append("전역 디자인 계약(토큰·테마) 변경")
+    if db.get("migrations") or any((db.get("api") or {}).get(k) for k in ("add", "modify", "remove")):
+        blockers.append("데이터 모델·API 계약 변경(db_api)")
+    if design_path_of(c) == "exploration":
+        blockers.append("새 디자인 방향 탐색(design.path: exploration)")
+    if project is not None:
+        known = existing_screens(project)
+        new_scr = sorted({screen_of(x) for x in d.get("screens") or []} | {i for i in (c["ids"].get("add") or []) if str(i).startswith("SCR-")})
+        new_scr = [x for x in new_scr if x not in known]
+        if new_scr:
+            blockers.append(f"새 화면 {new_scr}")
+    return {"declared": contract_scale(c), "effective": scale_of(c), "reason": str(c.get("scale_reason") or "").strip() or None,
+            "light_eligible": not blockers, "light_blockers": blockers,
+            "recommended": "light" if not blockers else "standard",
+            "note": "규모는 요구사항 명확성·의존성·사용자 흐름 변경·디자인 시스템 재사용·신규 화면/상호작용·API·데이터·권한·불확실성·기존 산출물 재사용으로 "
+                    "AI가 판단합니다. 엔진 추천은 Light와 맞지 않는 사실이 없으면 light, 있으면 standard(규모가 크고 불확실하면 full)입니다. "
+                    "위험도는 규모와 별개로 필수 검증을 강화합니다."}
+
+
+def execution_skips(c: dict) -> dict[str, dict]:
+    """생략 항목(계약 선언 + Light 기본 생략). {item: {reason, source}}"""
+    out = {}
+    if scale_of(c) == "light" and contract_scale(c):
+        for k, why in LIGHT_IMPLIED_SKIPS.items():
+            if k == "exploration" and design_path_of(c) == "exploration":
+                continue
+            out[k] = {"reason": why, "source": "scale"}
+    for x in (c.get("execution") or {}).get("skip") or []:
+        out[str(x.get("item"))] = {"reason": str(x.get("reason") or "").strip(), "source": "contract"}
+    return out
+
+
+def execution_plan(project: Path | None, c: dict, imp: dict) -> dict:
+    """변경 계약에서 도출한 실행 계획(읽기 전용): 필수·조건부·생략(근거)·재사용·필수 검증·승인 경계.
+    규모는 생략·재사용(무엇을 새로 만들지)만 바꾸고, 필수 검증(안전 하한선)은 규모와 무관하게 같습니다."""
+    ids = c.get("ids") or {}
+    d = c.get("design") or {}
+    has_ids = any(ids.get(k) for k in ("add", "modify", "remove"))
+    design = has_design_scope(c) or bool(imp.get("stages_affected"))
+    path = design_path_of(c) if design else None
+    risk = sorted(risk_tags(c.get("risky_ops") or []))
+    required, conditional, reuse = [], [], []
+    skipped = {}
+    if has_ids:
+        required.append("planning_docs")
+    else:
+        skipped["planning_docs"] = {"reason": "요구사항 ID 변경 없음 — 승인 기획 재사용", "source": "engine"}
+        reuse.append("승인 기획 문서(변경 없음)")
+    if design:
+        required.append("design_change")
+        conditional.append("design_docs")
+        if path in ("preview", "exploration"):
+            required.append("preview")
+        else:
+            skipped["preview"] = {"reason": "Direct: 제품 화면 실측으로 검증(프리뷰 수정·빌드·실측 없음)", "source": "design_path"}
+            reuse.append("기존 프리뷰(바뀐 화면은 시각 기준을 제품 구현으로 옮기고 낡은 참고로 표시)")
+        if path == "exploration":
+            required.append("exploration")
+        elif "exploration" not in skipped:
+            skipped["exploration"] = {"reason": "새 디자인 방향 탐색 아님", "source": "design_path"}
+    else:
+        for k in ("design_docs", "preview", "exploration", "images"):
+            skipped[k] = {"reason": "디자인 변경 없음 — 디자인 산출물 요구 안 함", "source": "engine"}
+        reuse.append("승인 디자인 산출물(변경 없음)")
+    if design and "images" not in skipped and not any(str(u).startswith(("AST-", "ASSET")) for u in d.get("units") or []):
+        conditional.append("images")
+    conditional.append("build_plan")
+    if (c.get("build") or {}).get("rework"):
+        required.append("rework")
+    reg_only = sorted(set((c.get("build") or {}).get("regression") or []) | set(engine_regression(c, imp)))
+    if reg_only:
+        reuse.append(f"구현 배치 {', '.join(reg_only)}(재작업 없이 회귀 검증만)")
+    reuse += [f"승인 단계 {', '.join(imp.get('stages_inherited') or [])}(영향 없음 — 재승인 없음)"] if imp.get("stages_inherited") else []
+    reuse += list((c.get("execution") or {}).get("reuse") or [])
+    for k, v in execution_skips(c).items():
+        skipped.setdefault(k, v)
+        if v["source"] == "contract":
+            skipped[k] = v
+    required = [x for x in required if x not in skipped]
+    conditional = [x for x in conditional if x not in skipped and x not in required]
+    verification = ["scope_check", "integrity", "regression", "tests", "finalize", "approvals"]
+    if risk:
+        verification.append("risk_verification")
+    if path == "direct":
+        verification.append("product_screen_verification")
+    return {"scale": scale_of(c), "scale_declared": contract_scale(c), "design_path": path, "risk_tags": risk,
+            "required": [{"item": x, "label": EXEC_LABEL[x]} for x in required],
+            "conditional": [{"item": x, "label": EXEC_LABEL[x], "when": {"design_docs": "바꿀 문서가 있을 때만", "build_plan": "배치 정의가 바뀔 때만(아니면 계획 기준 승계)",
+                                                                       "images": "자산 변경이 필요할 때만"}.get(x, "")} for x in conditional],
+            "skipped": [{"item": k, "label": EXEC_LABEL.get(k, k), **v} for k, v in sorted(skipped.items())],
+            "reuse": reuse,
+            "verification": [{"item": x, "label": EXEC_LABEL[x]} for x in verification] + [{"item": "contract", "label": v} for v in c.get("verification") or []],
+            "approval_boundaries": ["변경 계약 1차 승인", "최종 통합 2차 승인",
+                                    "실질적 계약 개정(요구사항·정책·디자인 의도·권한·위험 확대·검증 완화) 재승인"]}
+
+
+def execution_gaps(project: Path | None, c: dict, imp: dict) -> list[str]:
+    """실행 계획의 결정적 모순(계약 승인 불가). 규모를 적은 계약만 검사합니다(기존 계약 형식 유지)."""
+    if not contract_scale(c):
+        return []
+    out = []
+    a = scale_assessment(project, c, imp)
+    if a["effective"] == "light" and a["light_blockers"]:
+        out.append(f"Light와 맞지 않는 사실: {'; '.join(a['light_blockers'])} — standard(또는 full)로 판단합니다")
+    ids = c.get("ids") or {}
+    design = has_design_scope(c) or bool(imp.get("stages_affected"))
+    for x in (c.get("execution") or {}).get("skip") or []:
+        item = str(x.get("item"))
+        if item in EXEC_FLOOR:
+            out.append(f"execution.skip {item}: 안전 하한선({EXEC_LABEL[item]})은 규모와 관계없이 생략할 수 없습니다")
+        elif item not in EXEC_SKIPPABLE:
+            out.append(f"execution.skip {item}: 알 수 없는 항목(생략 가능: {', '.join(EXEC_SKIPPABLE)})")
+        elif not str(x.get("reason") or "").strip():
+            out.append(f"execution.skip {item}: 생략 근거(reason)가 없습니다")
+        elif item == "planning_docs" and any(ids.get(k) for k in ("add", "modify", "remove")):
+            out.append("execution.skip planning_docs: 요구사항 ID를 바꾸는 계약은 기획 개정을 생략할 수 없습니다")
+        elif item == "preview" and design and design_path_of(c) in ("preview", "exploration"):
+            out.append(f"execution.skip preview: 디자인 실행 경로 {design_path_of(c)}는 프리뷰가 필수입니다(생략하려면 direct로 경로 판단)")
+        elif item == "exploration" and design_path_of(c) == "exploration":
+            out.append("execution.skip exploration: exploration 경로는 탐색이 필수입니다")
+    if risk_tags(c.get("risky_ops") or []) and not c.get("verification"):
+        out.append(f"위험 태그 {sorted(risk_tags(c.get('risky_ops') or []))}가 있는데 계약 검증 기준(verification)이 비어 있습니다 — 위험에 필요한 검증을 적습니다")
+    return out
+
+
+IMAGE_EXT = (".png", ".jpg", ".jpeg", ".webp", ".gif", ".svg", ".avif")
+
+
+def execution_actuals(project: Path, pk: dict) -> dict[str, list[str]]:
+    """패키지가 실제로 한 작업(열 때 이후 변경 기준, 읽기 전용)."""
+    ch = changed_since_open(project, pk)
+    act: dict[str, list[str]] = {k: [] for k in EXEC_SKIPPABLE}
+    for rel, (o, n) in ch.items():
+        if rel in PLANNING_FILES:
+            act["planning_docs"].append(rel)
+        elif rel.startswith("docs/design/"):
+            act["design_docs"].append(rel)
+        elif rel.startswith("design-preview/"):
+            act["preview"].append(rel)
+        elif rel.startswith("design-explore/"):
+            act["exploration"].append(rel)
+        if rel in PLAN_FILES:
+            act["build_plan"].append(rel)
+        if rel.lower().endswith(IMAGE_EXT) and rel.startswith(("design-", "docs/")):
+            act["images"].append(rel)
+        if o is None and n is not None and rel.startswith("docs/") and not rel.startswith(CHANGES_DIR + "/") and rel.endswith((".md", ".json", ".toml")):
+            act["new_documents"].append(rel)
+    if act["build_plan"]:
+        old = git_bytes(project, pk["base"]["commit"], PLAN_FILES[0])
+        pre = project / pk["base"]["backup_dir"] / PLAN_FILES[0]
+        if PLAN_FILES[0] in pk["base"]["dirty"] and pre.is_file():
+            old = pre.read_bytes()
+        try:
+            ob = {b["id"] for b in (json.loads(old.decode()) if old else {"batches": []}).get("batches") or []}
+            nb = {b["id"] for b in json.loads((project / PLAN_FILES[0]).read_text(encoding="utf-8")).get("batches") or []}
+            act["new_batches"] = sorted(nb - ob)
+        except (ValueError, OSError):
+            pass
+    return act
+
+
+def execution_violations(project: Path, pk: dict) -> list[str]:
+    """선언한 실행 계획(생략 항목)과 실제 작업의 차이 → 실행 계획 재평가 필요(scale_exceeded). 규모를 적은 계약만."""
+    c = pk["contract"]["scope"]
+    if not contract_scale(c):
+        return []
+    act = execution_actuals(project, pk)
+    out = []
+    for item, v in sorted(execution_skips(c).items()):
+        if act.get(item):
+            out.append(f"{item}({EXEC_LABEL.get(item, item)}): 생략하기로 했지만 실제로 했습니다 {act[item][:5]} — {v['reason']}")
+    return out
+
+
+def raise_scale_exceeded(items: list[str]) -> None:
+    raise Blocked("scale_exceeded", "실제 작업이 계약의 실행 계획(작업 규모·생략 항목)을 넘었습니다. 실행 계획을 재평가해 계약을 개정합니다 — "
+                  "규모 상향·생략 철회는 기술적 개정(승인 승계)이고, 요구사항·정책·디자인 의도·권한·위험 범위가 넓어질 때만 사용자 재승인이 필요합니다.",
+                  items=items, next="amend-contract(scale 상향 또는 execution.skip 철회) → 계속")
 
 
 def review_scope(c: dict) -> set[str]:
@@ -359,6 +703,12 @@ def coverage(c: dict, imp: dict, pdiff: dict | None, project: Path | None = None
     if pdiff and pdiff.get("known"):
         actual = set(pdiff["added"]) | set(pdiff["modified"]) | set(pdiff["removed"])
         gaps["planning_ids"] = sorted(actual - declared)
+    eg = execution_gaps(project, c, imp)
+    if eg:  # 규모·실행 계획 모순(규모를 적은 계약만, 키는 있을 때만)
+        gaps["execution"] = eg
+    dp = design_path_gaps(project, c, imp)
+    if dp:  # direct로 할 수 없는 사실(검증 불가·시스템 밖 변경)이 있는 direct 계약은 승인할 수 없음 — 키는 있을 때만(기존 결과 형식 유지)
+        gaps["design_path"] = dp
     return gaps
 
 
@@ -373,13 +723,19 @@ def gap_fill_hint(gaps: dict, risk_warnings: list | None = None) -> dict:
         hint["risky_ops_note"] = "재작업 배치가 계획에서 받은 위험 태그입니다. 이 패키지에서 그 배치를 재작업하려면 계약 risky_ops에 태그로 적어 함께 승인받습니다"
     if gaps.get("planning_ids"):
         hint["ids"] = gaps["planning_ids"]
+    if gaps.get("execution"):
+        hint["scale"] = "standard"
+        hint["execution_note"] = "Light와 맞지 않는 사실이 있으면 standard(또는 full)로, 안전 하한선·필수 작업은 execution.skip에서 뺍니다"
+    if gaps.get("design_path"):
+        hint["design.path"] = "preview"
+        hint["design_path_note"] = "direct로 검증·구현할 수 없는 사실이 있습니다. preview(또는 새 디자인 방향이면 exploration)로 바꾸거나 막는 사실을 해소합니다"
     return hint
 
 
 # 계약 개정 분류(P3): 승인된 의도를 바꾸지 않는 기술적 개정은 엔진이 검증해 이전 승인을 승계합니다.
 # 실질 변경(새 요구사항·정책·권한·디자인 범위·위험 증가·검증 완화)은 사용자 재승인이 필요합니다.
 _GROW_IS_SUBSTANTIVE = {"design.units": True, "design.screens": True, "design.files": True, "files": True, "build.rework": True,
-                        "tests.remove": True, "tests.modify": True,
+                        "tests.remove": True, "tests.modify": True, "design.preview_resync": False,
                         "keep": False, "review": False, "build.regression": False, "tests.add": False, "verification": False}
 
 
@@ -416,12 +772,32 @@ def classify_amendment(old: dict, new: dict) -> dict:
             (subst if grow_subst else tech).append(f"{path} 추가: {added}")
         if removed:
             (tech if grow_subst else subst).append(f"{path} 제거: {removed}")
+    os_, ns_ = scale_of(old), scale_of(new)
+    if os_ != ns_:
+        # 규모 변경 자체는 실행 수준(무엇을 새로 만들지)만 바꿉니다. 안전 하한선·검증 기준·범위가 그대로면 기술적(승인 승계).
+        # 검증 기준 제거·회귀 축소·범위 확대는 아래 각 항목 규칙으로 실질적 개정이 됩니다(규모 하향이 검증 약화를 숨기지 못함).
+        tech.append(f"작업 규모 {os_} → {ns_}" + (" (상향)" if SCALE_RANK[ns_] > SCALE_RANK[os_] else " (하향 — 검증 조건 그대로일 때만 승계)"))
+    elif contract_scale(old) != contract_scale(new):
+        tech.append(f"작업 규모 표기({contract_scale(old)} → {contract_scale(new)}, 실제 규모 {ns_} 동일)")
+    if norm_text(str(old.get("scale_reason") or "")) != norm_text(str(new.get("scale_reason") or "")):
+        tech.append("작업 규모 판단 근거 문구")
+    if json.dumps(old.get("execution") or {}, sort_keys=True, ensure_ascii=False) != json.dumps(new.get("execution") or {}, sort_keys=True, ensure_ascii=False):
+        tech.append("실행 계획(생략·재사용 항목) 조정 — 안전 하한선은 생략 불가(계약 공백으로 검사)")
+    op, np_ = design_path_of(old), design_path_of(new)
+    if op != np_:
+        # direct → preview: 같은 디자인 의도에 프리뷰 검증을 더함(검증 강화) → 기술적. 그 밖(검증 축소·새 디자인 방향 탐색)은 실질적
+        ((tech if (op, np_) == ("direct", "preview") else subst)
+         .append(f"디자인 실행 경로 {op} → {np_}" + (" (검증 강화)" if (op, np_) == ("direct", "preview") else "")))
+    elif contract_design_path(old) != contract_design_path(new):
+        tech.append(f"디자인 실행 경로 표기({contract_design_path(old)} → {contract_design_path(new)}, 실제 경로 {np_} 동일)")
+    if norm_text(str((old.get("design") or {}).get("path_reason") or "")) != norm_text(str((new.get("design") or {}).get("path_reason") or "")):
+        tech.append("디자인 실행 경로 판단 근거 문구")
     ot, nt = risk_tags(old.get("risky_ops") or []), risk_tags(new.get("risky_ops") or [])
     if nt - ot:
         subst.append(f"위험 작업 추가: {sorted(nt - ot)}")
     elif _contract_list(old, "risky_ops") != _contract_list(new, "risky_ops"):
         tech.append(f"위험 표기 정리(정규화 태그 {sorted(nt)}{' 축소' if ot - nt else ' 동일'})")
-    known = set(CONTRACT_KEYS) | {"schema", "review"}
+    known = set(CONTRACT_KEYS) | {"schema", "review", "scale", "scale_reason", "execution"}
     for k in sorted((set(old) | set(new)) - known):
         if json.dumps(old.get(k), sort_keys=True) != json.dumps(new.get(k), sort_keys=True):
             subst.append(f"알 수 없는 항목 {k} 변경")
@@ -588,6 +964,8 @@ def cmd_open(project: Path, a) -> None:
         "screens", "design_units", "stages_affected", "stages_inherited", "batches", "preview_files", "widened")},
           "gaps": gaps, "approvable": not any(gaps.values()), "preexisting_uncommitted": sorted(dirty),
           "regression_scope": engine_regression(c, imp), "risk_warnings": risk_gaps(project, c), "fill_hint": gap_fill_hint(gaps, risk_gaps(project, c)),
+          **({"design_path": dpa} if (dpa := design_path_assessment(project, c, imp)) else {}),
+          "scale": scale_assessment(project, c, imp), "execution_plan": execution_plan(project, c, imp),
           "next": ("계약이 덮지 못한 영향이 있습니다. fill_hint대로 계약을 보완해 amend-contract 후 승인 요청(승인 전 보완은 사용자 개입이 아님)" if any(gaps.values())
                    else f"{pk['contract']['md']}를 사용자에게 보여 주고 1차 승인 문장을 받아 approve-contract --id {pid} --note")})
 
@@ -629,12 +1007,15 @@ def cmd_amend(project: Path, a) -> None:
         log(pk, "contract_approval_carried", revision=rev, digest=rec["digest"][:12], changes=cls["technical"][:20])
         save(project, st)
         emit({"ok": True, "id": pk["id"], "status": "executing", "revision": rev, "approval_carried": True, "technical_changes": cls["technical"],
+              "scale": scale_assessment(project, c, imp), "execution_plan": execution_plan(project, c, imp),
               "gaps": gaps, "next": "기술적 개정(승인된 의도·위험·검증 기준 불변)이라 이전 계약 승인을 승계했습니다. 사용자 재승인 없이 계속 진행합니다."})
     pk.update(impact=imp, gaps=gaps, status="awaiting_contract_approval")  # 실질적으로 바뀐 계약은 이전 승인을 재사용하지 않음
     save(project, st)
     emit({"ok": True, "id": pk["id"], "status": pk["status"], "revision": rev, "gaps": gaps, "approvable": not any(gaps.values()),
           "substantive_changes": cls["substantive"], "technical_changes": cls["technical"], "impact_widened": widened,
           "risk_warnings": risk_gaps(project, c), "fill_hint": gap_fill_hint(gaps, risk_gaps(project, c)), "approval_carried": False,
+          **({"design_path": dpa} if (dpa := design_path_assessment(project, c, imp)) else {}),
+          "scale": scale_assessment(project, c, imp), "execution_plan": execution_plan(project, c, imp),
           "next": ("공백을 fill_hint대로 보완해 다시 amend-contract" if any(gaps.values()) else
                    "실질적 계약 변경입니다. 개정된 계약(substantive_changes)을 사용자에게 보여 주고 새 승인 문장을 받아 approve-contract(이전 승인 재사용 불가)"
                    if (cls["substantive"] or widened or last is None or last.get("revision") != old_rev) else
@@ -679,7 +1060,9 @@ def cmd_approve_contract(project: Path, a) -> None:
     log(pk, "contract_approved", revision=rec["revision"], digest=rec["digest"][:12])
     save(project, st)
     emit({"ok": True, "id": pk["id"], "status": "executing", "approval": {k: rec[k] for k in ("revision", "digest", "at")},
-          "next": "기획 개정 → snapshot-planning → (디자인 영향 시) product_design.py change open --package → … → snapshot-plan → 구현·검증 → regression → submit-final"})
+          "next": ("기획 개정 → snapshot-planning → (디자인 영향 시) product_design.py change open --package → … → snapshot-plan → 구현·검증 → regression → submit-final"
+                   + (" | Direct: 디자인 변경은 필요한 문서만(design-preview 수정·빌드·실측 없음), 제품 코드는 재작업 배치로 바로 구현, "
+                      "verify --available browser로 제품 화면을 실측합니다" if design_path_of(pk["contract"]["scope"]) == "direct" else ""))})
 
 
 def norm_text(s: str) -> str:
@@ -763,6 +1146,9 @@ def cmd_snapshot_plan(project: Path, a) -> None:
     ob = {b["id"]: b for b in oldp.get("batches") or []}
     nb = {b["id"]: b for b in newp.get("batches") or []}
     changed = sorted(k for k in set(ob) | set(nb) if ob.get(k) != nb.get(k))
+    ev = [x for x in execution_violations(project, pk) if x.startswith(("new_batches", "build_plan"))]
+    if ev:  # Light(또는 생략 선언)인데 새 배치·계획 개정 → 실행 계획 재평가(규모 상향은 기술적 개정)
+        raise_scale_exceeded(ev)
     # 계획 배치 정의 변경은 사용자가 문장으로 승인한 계약 범위(재작업·회귀)에서만(기술적 개정 승계로 늘어난 회귀 배치는 계획 변경 권한이 아님)
     us = ((pk.get("contract_approvals") or [{}])[-1].get("user_scope")) or user_scope_of(pk["contract"]["scope"])
     allowed = (set(pk["contract"]["scope"]["build"].get("rework") or []) & set(us.get("rework") or [])) | \
@@ -794,6 +1180,28 @@ def cmd_review(project: Path, a) -> None:
     emit({"ok": True, "id": pk["id"], "reviewed_unchanged": pk["design"]["reviewed_unchanged"]})
 
 
+
+def vd_blocks(text: str) -> dict[str, str]:
+    """Design Direction의 VD 블록: '### VD-###' 헤딩부터 다음 같은 수준 이상 헤딩(#~###) 전까지의 내용."""
+    out: dict[str, list[str]] = {}
+    cur = None
+    for line in text.splitlines():
+        m = re.match(r"^(#{1,3}) ", line)
+        if m:
+            v = re.match(r"^### (VD-\d{3})\b", line)
+            cur = v.group(1) if v else None
+            if cur:
+                out.setdefault(cur, [])
+        if cur:
+            out[cur].append(line)
+    return {k: "\n".join(v) for k, v in out.items()}
+
+
+def vd_changed(old: str, new: str) -> set[str]:
+    """내용이 바뀌었거나 새로 생기거나 사라진 VD 블록 ID."""
+    ob, nb = vd_blocks(old), vd_blocks(new)
+    return {k for k in set(ob) | set(nb) if ob.get(k) != nb.get(k)}
+
 def scope_violations(project: Path, pk: dict) -> dict:
     c = pk["contract"]["scope"]
     ch = changed_since_open(project, pk)
@@ -801,7 +1209,8 @@ def scope_violations(project: Path, pk: dict) -> dict:
     allowed += [p for t in c["tests"].get("remove") or [] for p in t.get("paths") or []]
     allowed += [p for t in (c["tests"].get("modify") or []) + (c["tests"].get("add") or []) if isinstance(t, dict) for p in t.get("paths") or []]
     if pk["impact"]["stages_affected"] or c["design"].get("units") or c["design"].get("screens"):
-        allowed += ["docs/design/*", "design-preview/**", "design-profile/**"]
+        # direct 경로는 프리뷰를 고치지 않습니다(고치면 계약 밖 → 경로 재평가)
+        allowed += ["docs/design/*", "design-profile/**"] + ([] if design_path_of(c) == "direct" else ["design-preview/**"])
     out = sorted(f for f in ch if not match(f, allowed))
     risky = sorted(f for f in ch if match(f, RISKY_PATTERNS) and not match(f, c["db_api"].get("migrations") or []))
     return {"out_of_scope": out, "risky": risky, "changed": sorted(ch)}
@@ -813,6 +1222,9 @@ def cmd_check(project: Path, a) -> None:
     v = scope_violations(project, pk)
     if v["out_of_scope"] or v["risky"]:
         escalate(project, st, pk, "files", {"out_of_scope": v["out_of_scope"], "risky_not_allowed": v["risky"]})
+    ev = execution_violations(project, pk)
+    if ev:  # 실행 계획 재평가 필요: 패키지를 멈춤 상태로 바꾸지 않음(작업량 증가는 사용자 개입 사유가 아님 — 계약 개정으로 승계)
+        raise_scale_exceeded(ev)
     emit({"ok": True, "id": pk["id"], "changed": v["changed"], "preexisting_uncommitted": sorted(pk["base"]["dirty"])})
 
 
@@ -821,23 +1233,63 @@ def build_state(project: Path) -> dict:
     return json.loads(p.read_text(encoding="utf-8")) if p.is_file() else {}
 
 
+def _reusable(x: dict, pid: str, avail: set[str]) -> bool:
+    """이 패키지 기준으로 이미 검증됐고(check가 무효화하지 않은) 지금도 유효한 배치 검증은 다시 실행하지 않습니다.
+    브라우저 검증이 미뤄진(browser_pending) 배치는 이번에 브라우저 환경이 있으면 다시 실행합니다(유예 검증을 통과로 보지 않음)."""
+    v = x.get("verification") or {}
+    if x["status"] not in ("verified", "approved") or v.get("package") != pid:
+        return False
+    if v.get("browser_pending") and "browser" in avail:
+        return False
+    return True
+
+
 def cmd_regression(project: Path, a) -> None:
+    """영향 범위 통합 회귀. 기본은 증분: 유효한 패키지 기준 검증은 재사용하고, 바뀐(stale)·미검증 배치만 실행합니다.
+    실행 중 다른 배치가 회귀(테스트 실패)로 무효가 되면 그 배치도 이어서 실행합니다. --force면 모든 배치를 다시 실행합니다.
+    같은 회귀 실행 안에서 runtime.toml [share] 단계는 코드·설정·환경이 같으면 한 번만 실행해 배치에 공유합니다(배치별 AC·E3 판정은 따로)."""
+    import time as _t
     st = require_enabled(project)
     pk = require_executing(project, st, a.id)
+    avail = {x.strip() for x in (getattr(a, "available", "") or "").split(",") if x.strip()}
+    run(PB, "check", "--project", project)  # 검증 이후 바뀐 배치를 stale로(Build 소유 파일만 씀)
+    rid = f"{pk['id']}-{datetime.now(timezone.utc).strftime('%Y%m%d%H%M%S')}-{uuid.uuid4().hex[:4]}"
+    extra = (["--available", a.available] if getattr(a, "available", "") else []) + ["--share", rid]
+    res, t0, rounds = {}, _t.time(), 0
+    while rounds < 5:
+        rounds += 1
+        b = build_state(project)
+        # 한 회귀 실행에서 배치는 한 번만 실행합니다. 예외: 통과했는데 뒤에 실행한 다른 배치의 회귀(테스트 실패)로 무효(stale)가 된 배치만 다시
+        # (실패한 배치를 같은 회귀에서 반복 실행해 재시도 한도를 소모하지 않음)
+        todo = [bid for bid, x in sorted((b.get("batches") or {}).items())
+                if (x.get("run") or {}).get("submitted") and x["status"] not in ("in_progress", "paused", "failed")
+                and (bid not in res and (getattr(a, "force", False) or not _reusable(x, pk["id"], avail))
+                     or bid in res and res[bid]["status"] in ("verified", "approved") and x["status"] == "stale")]
+        if not todo:
+            break
+        for i, bid in enumerate(todo, 1):
+            print(f"[regression {pk['id']}] {i}/{len(todo)} {bid} 실행 중 · 경과 {round(_t.time() - t0)}초", file=sys.stderr, flush=True)
+            code, out = run(PB, "verify", "--project", project, "--batch", bid, *extra)
+            x = build_state(project)["batches"][bid]
+            res[bid] = {"code": code, "status": x["status"], "run_id": ((x.get("verification")) or {}).get("run_id"), "error": out.get("error"),
+                        "executed": True, **({"shared_steps": out["shared_steps"]} if out.get("shared_steps") else {}),
+                        **({"env_failed": out.get("steps")} if out.get("error") == "environment_failed" else {})}
     b = build_state(project)
-    res = {}
-    for bid, x in sorted((b.get("batches") or {}).items()):
-        if not ((x.get("run") or {}).get("submitted")) or x["status"] in ("in_progress", "paused", "failed"):
-            continue
-        extra = ["--available", a.available] if getattr(a, "available", "") else []
-        code, out = run(PB, "verify", "--project", project, "--batch", bid, *extra)
-        res[bid] = {"code": code, "status": build_state(project)["batches"][bid]["status"],
-                    "run_id": ((build_state(project)["batches"][bid].get("verification")) or {}).get("run_id"), "error": out.get("error")}
-    ok = all(v["status"] in ("verified", "approved") and v["code"] == 0 for v in res.values())
-    pk["regression"] = {"at": now(), "ok": ok, "results": res, "artifacts": digest(changed_since_open(project, pk))}
+    for bid, x in sorted((b.get("batches") or {}).items()):  # 재사용한(다시 실행하지 않은) 유효 검증
+        if bid not in res and (x.get("run") or {}).get("submitted") and x["status"] not in ("in_progress", "paused", "failed"):
+            res[bid] = {"code": 0, "status": x["status"], "run_id": ((x.get("verification")) or {}).get("run_id"), "reused": True}
+    env = {k: v["env_failed"] for k, v in res.items() if v.get("env_failed")}
+    ok = all(v["status"] in ("verified", "approved") and v["code"] == 0 for v in res.values()) and not env
+    pk["regression"] = {"at": now(), "ok": ok, "results": res, "artifacts": digest(changed_since_open(project, pk)),
+                        "executed": sorted(k for k, v in res.items() if v.get("executed")), "reused": sorted(k for k, v in res.items() if v.get("reused")),
+                        "seconds": round(_t.time() - t0, 1)}
     log(pk, "regression", ok=ok)
     save(project, st)
-    emit({"ok": ok, "id": pk["id"], "results": res}, 0 if ok else 2)
+    emit({"ok": ok, "id": pk["id"], "results": res, "executed": pk["regression"]["executed"], "reused": pk["regression"]["reused"],
+          "seconds": pk["regression"]["seconds"],
+          **({"error": "environment_failed", "environment": env,
+              "message": "검증 실행 환경 실패(제품 실패 아님). 기존 검증·승인은 그대로입니다. 환경을 복구한 뒤 regression을 다시 실행합니다."} if env else {})},
+         0 if ok else 2)
 
 
 def design_package_cr(project: Path, pid: str) -> dict | None:
@@ -857,6 +1309,43 @@ def design_cr_diff_digest(project: Path, cr: dict) -> str | None:
         return CH.cr_diff(project, dst, cr)["digest"]
     except Exception:  # noqa: BLE001
         return None
+
+
+def product_screen_verification(project: Path, pk: dict, targets: list[str], b: dict) -> tuple[dict, list[str]]:
+    """Direct 경로의 제품 화면 실측(기존 Build UI 검증·브라우저 증거 재사용, 읽기 전용).
+    화면(SCR-001)·상태(SCR-001-ST2)마다: 이 패키지 기준으로 검증된(verification.package) 배치의 UI 검증 기록에서
+    브라우저 단계가 통과(passed — 미실행·미설정·browser_pending은 실패)했고, 그 화면(상태)에 브라우저 결과로 통과한 상태 증거(E2)가 있어야 합니다.
+    뷰포트·접근성·콘솔 오류·핵심 상호작용·토큰·공통 컴포넌트 판정은 /product-build verify가 이미 차단 조건으로 적용합니다(여기서 약화하지 않음)."""
+    out, problems = {}, []
+    for t in targets:
+        sid = screen_of(t)
+        why = []
+        for bid, x in sorted((b.get("batches") or {}).items()):
+            ver = x.get("verification") or {}
+            ui = ver.get("ui") or {}
+            states = {k: r for k, r in (ui.get("states") or {}).items() if r.get("screen") == sid and (k == t or t == sid)}
+            if not states:
+                continue
+            if ver.get("package") != pk["id"] or x.get("status") not in ("verified", "approved"):
+                why.append(f"{bid}: 이 패키지 기준 검증 아님(상태 {x.get('status')}, 기준 {ver.get('package')})")
+                continue
+            bstat = (ui.get("browser") or {}).get("status")
+            if bstat != "passed":
+                why.append(f"{bid}: 브라우저 검증 {bstat or '없음'}(제품 화면을 실제로 실측하지 않음)")
+                continue
+            ok_states = sorted(k for k, r in states.items() if r.get("status") == "verified"
+                               and any(e.get("source") == "browser" and e.get("status") == "passed" for e in r.get("evidence") or []))
+            if not ok_states or (t != sid and t not in ok_states):
+                why.append(f"{bid}: {t}의 브라우저 실측 통과 상태가 없습니다")
+                continue
+            results = [r for r in ((ui.get("browser") or {}).get("results") or []) if r.get("screen") == sid and not r.get("blocking")]
+            out[t] = {"source": "product", "package": pk["id"], "batch": bid, "run_id": ver.get("run_id"), "states": ok_states,
+                      "viewports": sorted({r.get("viewport") for r in results if r.get("viewport")}), "ui_evidence": ui.get("evidence_digest")}
+            break
+        if t not in out:
+            problems.append(f"[direct_product_unverified] {t}: 제품 화면 실측(이 패키지 기준 verify의 브라우저 E2)이 없습니다"
+                            + (f" — {'; '.join(why[:4])}" if why else " — 이 화면을 구현한 배치의 UI 검증 기록이 없습니다(재작업 배치 verify --available browser)"))
+    return out, problems
 
 
 def final_bundle(project: Path, pk: dict) -> dict:
@@ -901,6 +1390,8 @@ def final_bundle(project: Path, pk: dict) -> dict:
                 from pd_impact import changed_ids
                 from pd_core import strip_fences as _sf
                 changed_units |= set(changed_ids(_sf(old.decode("utf-8", "replace")) if old else "", _sf((project / rel).read_text(encoding="utf-8"))))
+                # (CP-003) 디자인 ID 규칙(SCR·CMP·UXD)은 VD를 세지 않으므로, VD 블록(### VD-###) 내용 변경·추가·삭제를 따로 셈
+                changed_units |= vd_changed(_sf(old.decode("utf-8", "replace")) if old else "", _sf((project / rel).read_text(encoding="utf-8")))
     elif imp["stages_affected"] and any(u not in reviewed for u in set(imp["design_units"]) | set(imp["screens"])):
         # 영향 단위가 모두 '바꾸지 않음'(계약 검토 범위 또는 review 근거)이면 빈 디자인 변경을 열 필요가 없습니다(디자인 기준은 finalize가 새 기획으로 rebase)
         problems.append(f"디자인 영향({', '.join(imp['stages_affected'])})이 있는데 패키지 디자인 변경이 없습니다(product_design.py change open --package)")
@@ -945,8 +1436,14 @@ def final_bundle(project: Path, pk: dict) -> dict:
         if x["status"] not in ("verified", "approved") or ver.get("package") != pk["id"]:
             problems.append(f"{bid}가 패키지 기준으로 검증되지 않았습니다(상태 {x['status']}, 기준 {ver.get('package')})"
                             + (" — 영향 배치 회귀 검증(regression)이 필요합니다" if scope == "regression_engine" else ""))
+        # 계약 배치(재작업·회귀)의 필수 브라우저 검증이 유예(browser_pending)면 디자인 경로와 관계없이 통과가 아님(검증 단계 optional은 유예가 생기지 않음).
+        # 계약 밖 엔진 회귀 배치는 막지 않고 묶음에 유예로 표시합니다.
+        if ver.get("browser_pending") and scope in ("rework", "regression"):
+            problems.append(f"[browser_pending] {bid}: 계약 배치의 필수 브라우저 검증이 실행되지 않았습니다(유예는 통과 아님) — "
+                            f"regression --available browser 또는 verify --batch {bid} --available browser")
         batches[bid] = {"status": x["status"], "run_id": ver.get("run_id"), "digest": ver.get("digest"), "package": ver.get("package"),
-                        "ui_evidence": (ver.get("ui") or {}).get("evidence_digest"), "scope": scope}
+                        "ui_evidence": (ver.get("ui") or {}).get("evidence_digest"), "scope": scope,
+                        **({"browser_pending": True} if ver.get("browser_pending") else {})}
     reg = pk.get("regression") or {}
     if not reg.get("ok"):
         problems.append("전체 회귀(regression)가 통과한 기록이 없습니다")
@@ -955,6 +1452,36 @@ def final_bundle(project: Path, pk: dict) -> dict:
     plan_prop = (pk.get("build") or {}).get("plan_proposal")
     if plan_prop and G.file_hashes(project, PLAN_FILES) != plan_prop["hashes"]:
         problems.append("구현 계획이 snapshot-plan 이후 바뀌었습니다")
+    execution = None
+    if contract_scale(c):  # 작업 규모를 적은 계약만(적지 않은 기존 계약의 묶음 형식은 그대로)
+        problems += [f"[execution] {g}" for g in execution_gaps(project, c, imp)]
+        problems += [f"[scale_exceeded] {x}" for x in execution_violations(project, pk)]
+        plan_now = execution_plan(project, c, imp)
+        act = execution_actuals(project, pk)
+        execution = {"scale": plan_now["scale"], "required": [x["item"] for x in plan_now["required"]],
+                     "skipped": {x["item"]: x["reason"] for x in plan_now["skipped"]}, "reuse": plan_now["reuse"],
+                     "performed": {k: len(v) for k, v in act.items() if v}}
+    if contract_design_path(c):  # 디자인 실행 경로를 적은 계약만(적지 않은 기존 계약의 묶음 형식은 그대로)
+        path = design_path_of(c)
+        design["path"] = path
+        targets = sorted({str(x) for x in c["design"].get("screens") or []})
+        problems += design_path_gaps(project, c, imp)
+        if path == "direct":
+            if targets and not cr:
+                problems.append("[direct_basis_unrecorded] Direct 화면의 시각 기준 전환을 기록할 패키지 디자인 변경이 없습니다"
+                                "(product_design.py change open --package → verify → submit, 문서 변경이 없어도 됨)")
+            if cr and (cr.get("verification") or {}).get("preview_touched"):
+                problems.append("[design_path_exceeded] Direct 패키지 디자인 변경이 design-preview를 고쳤습니다")
+            vb, probs = product_screen_verification(project, pk, targets, b)
+            problems += probs
+            design["visual_basis"] = vb
+        else:
+            rs = sorted({str(x) for x in c["design"].get("preview_resync") or []})
+            if rs:
+                ver = (cr or {}).get("verification") or {}
+                if not cr or not ver.get("preview_touched") or ver.get("result") != "pass":
+                    problems.append(f"[preview_resync_unverified] 프리뷰 재동기화 화면 {rs}: 프리뷰를 고치고 영향 화면을 실측한 패키지 디자인 변경이 없습니다")
+                design["visual_basis"] = {t: {"source": "preview", "package": pk["id"], "resynced": True} for t in rs}
     if problems:
         raise Blocked("final_not_ready", "최종 통합 승인 조건을 충족하지 않았습니다.", problems=problems)
     artifacts = {rel: n for rel, (o, n) in changed_since_open(project, pk).items()}
@@ -964,7 +1491,8 @@ def final_bundle(project: Path, pk: dict) -> dict:
             "planning": prop, "design": design, "reviewed_unchanged": sorted(reviewed), "plan": plan_prop, "batches": batches,
             "regression": {"at": reg.get("at"), "results": {k: v["status"] for k, v in reg.get("results", {}).items()}},
             "impact_digest": imp["digest"], "stages_affected": imp["stages_affected"], "stages_inherited": imp["stages_inherited"],
-            "artifacts_after": artifacts, "artifacts_before": before, "preexisting_uncommitted": sorted(pk["base"]["dirty"])}
+            "artifacts_after": artifacts, "artifacts_before": before, "preexisting_uncommitted": sorted(pk["base"]["dirty"]),
+            **({"execution": execution} if execution else {})}
 
 
 def cmd_submit_final(project: Path, a) -> None:
@@ -979,7 +1507,7 @@ def cmd_submit_final(project: Path, a) -> None:
     emit({"ok": True, "id": pk["id"], "status": pk["status"], "digest": pk["final"]["digest"], "show_user": {
         "changed_artifacts": sorted(bundle["artifacts_after"]), "stages_affected": bundle["stages_affected"], "stages_inherited": bundle["stages_inherited"],
         "reviewed_unchanged": bundle["reviewed_unchanged"], "design": bundle["design"], "batches": bundle["batches"], "regression": bundle["regression"],
-        "preexisting_uncommitted": bundle["preexisting_uncommitted"]},
+        "preexisting_uncommitted": bundle["preexisting_uncommitted"], **({"execution": bundle["execution"]} if bundle.get("execution") else {})},
           "next": "변경 전후·화면 검증·구현/회귀 결과·영향/유지 승인을 사용자에게 보여 주고 2차 승인 문장을 받아 approve-final --note"})
 
 
@@ -996,12 +1524,14 @@ def cmd_approve_final(project: Path, a) -> None:
     from pd_core import package_contract_valid
     if not package_contract_valid(project, dict(pk, id=pk["id"])):
         raise Blocked("contract_modified", "계약 파일이 승인 이후 바뀌었습니다.")
+    recover = (f"제출 이후 변경을 되돌린 뒤 같은 묶음으로 approve-final, 또는 resume --id {pk['id']} --reopen --reason '<사유>'로 "
+               "실행 상태로 돌아가 필요한 검증(verify·regression) 후 다시 submit-final 합니다")
     try:
         fresh = final_bundle(project, dict(pk, status="executing"))
     except Blocked as e:
-        raise Blocked("changed_since_final_submit", "제출 이후 조건이 바뀌었습니다. 다시 submit-final 합니다.", detail=e.payload)
+        raise Blocked("changed_since_final_submit", "제출 이후 조건이 바뀌었습니다.", detail=e.payload, hint=recover)
     if digest(fresh) != pk["final"]["digest"]:
-        raise Blocked("changed_since_final_submit", "최종 승인 묶음을 제출한 뒤 산출물·검증 결과가 바뀌었습니다. 다시 submit-final 합니다.")
+        raise Blocked("changed_since_final_submit", "최종 승인 묶음을 제출한 뒤 산출물·검증 결과가 바뀌었습니다.", hint=recover)
     pk["final"].update(statement=note, at=now())
     pk["status"] = "finalizing"
     log(pk, "final_approved", digest=pk["final"]["digest"][:12])
@@ -1085,10 +1615,25 @@ def cmd_finalize(project: Path, a) -> None:
 def cmd_resume(project: Path, a) -> None:
     st = require_enabled(project)
     pk = get_pkg(st, a.id)
+    if getattr(a, "reopen", False):
+        # 최종 승인 대기 → 실행 상태(공식 전이): 제출 묶음은 이력으로 보존하고 승인으로 기록하지 않습니다.
+        # 검증·회귀 결과는 건드리지 않습니다(submit-final이 다시 유효성을 판정).
+        if pk["status"] != "awaiting_final_approval":
+            raise Blocked("invalid_transition", f"--reopen은 최종 승인 대기 패키지에만 씁니다({pk['id']} 상태 {pk['status']}).")
+        reason = (getattr(a, "reason", "") or "").strip()
+        if not reason:
+            raise Blocked("reason_required", "실행 상태로 되돌리는 사유(--reason)가 필요합니다.")
+        pk.setdefault("final_history", []).append(dict(pk["final"] or {}, reopened_at=now(), reopen_reason=reason))
+        pk["final"] = None
+        pk["status"] = "executing"
+        log(pk, "final_reopened", reason=reason[:200], digest=(pk["final_history"][-1].get("digest") or "")[:12])
+        save(project, st)
+        emit({"ok": True, "id": pk["id"], "status": "executing", "final_history": len(pk["final_history"]),
+              "next": "필요한 수정·검증(verify·regression) 후 submit-final → 사용자 최종 승인(approve-final)"})
     if pk["status"] == "finalizing":
         return finalize(project, pk["id"])
     nxt = {"awaiting_contract_approval": "계약을 사용자에게 보여 주고 approve-contract", "escalated": "amend-contract → approve-contract",
-           "awaiting_final_approval": "묶음을 보여 주고 approve-final", "approved": "완료", "abandoned": "취소됨"}.get(pk["status"])
+           "awaiting_final_approval": "묶음을 보여 주고 approve-final(제출 이후 다시 고쳐야 하면 resume --reopen --reason)", "approved": "완료", "abandoned": "취소됨"}.get(pk["status"])
     if pk["status"] == "executing":
         done = []
         if (pk.get("planning") or {}).get("proposal"):
@@ -1100,7 +1645,11 @@ def cmd_resume(project: Path, a) -> None:
         if (pk.get("regression") or {}).get("ok"):
             done.append("regression")
         nxt = {"done": done, "next": "남은 단계: " + ", ".join(x for x in ("snapshot-planning", "design", "snapshot-plan", "구현·verify", "regression", "submit-final")
-                                                              if not any(x.split()[0] in d for d in done))}
+                                                              if not any(x.split()[0] in d for d in done)),
+               **({"design_path": design_path_of(pk["contract"]["scope"])} if contract_design_path(pk["contract"]["scope"]) else {})}
+        if design_path_of(pk["contract"]["scope"]) == "direct" and contract_design_path(pk["contract"]["scope"]):
+            nxt["design_path_note"] = ("Direct: 디자인 변경은 문서만(design-preview 수정 없음), 제품 코드는 재작업 배치, "
+                                       "화면 검증은 verify --available browser(제품 화면 실측)입니다")
     emit({"ok": True, "id": pk["id"], "status": pk["status"], "next": nxt})
 
 
@@ -1171,13 +1720,54 @@ def cmd_status(project: Path, a) -> None:
                                                                        for k, v in (st.get("packages") or {}).items()}})
 
 
+def deferred_checks(project: Path, st: dict) -> dict:
+    """미실행·유예·무효 검증(읽기 전용): 진행 중 패키지의 회귀·제품 실측 상태와 구현 배치의 검증 상태. 유예 항목은 통과로 세지 않습니다."""
+    b = build_state(project)
+    out: dict = {}
+    pend = {k: x["status"] for k, x in (b.get("batches") or {}).items() if (x.get("run") or {}).get("submitted")
+            and x["status"] not in ("verified", "approved")}
+    if pend:
+        out["batches_not_verified"] = pend
+    bp = sorted(k for k, x in (b.get("batches") or {}).items() if ((x.get("verification") or {}).get("browser_pending")))
+    if bp:
+        out["browser_pending"] = bp
+    for pid, pk in (st.get("packages") or {}).items():
+        if pk.get("status") in ("executing", "escalated"):
+            reg = pk.get("regression") or {}
+            out.setdefault("packages", {})[pid] = {"regression": ("not_run" if not reg else "failed" if not reg.get("ok")
+                                                                  else "stale" if reg.get("artifacts") != digest(changed_since_open(project, pk)) else "passed"),
+                                                   "final_approval": "not_submitted"}
+    return out
+
+
+def deploy_blockers(dfr: dict) -> list[str]:
+    """배포 준비 검사(gate --deploy): 배포 대상(구현을 제출한 배치)의 필수 검증 누락. 미구현(제출 기록 없는) 배치와
+    선택(optional) 검증 단계는 대상이 아닙니다(deferred_checks가 이미 제외). 유예·미검증을 통과로 바꾸지 않고 보고만 합니다."""
+    out = [f"{k}: 검증되지 않았습니다(상태 {v})" for k, v in sorted((dfr.get("batches_not_verified") or {}).items())]
+    out += [f"{k}: 필수 브라우저 검증이 실행되지 않았습니다(browser_pending)" for k in dfr.get("browser_pending") or []
+            if k not in (dfr.get("batches_not_verified") or {})]
+    return out
+
+
 def cmd_gate(project: Path, a) -> None:
-    """공식 빌드·배포 게이트: 최종 승인·finalize가 끝나지 않은 패키지가 있으면 종료 2(미승인 산출물이 작업 트리에 있음)."""
+    """공식 빌드·배포 게이트: 최종 승인·finalize가 끝나지 않은 패키지가 있으면 종료 2(미승인 산출물이 작업 트리에 있음).
+    미실행·유예 검증(deferred)을 함께 보여 줍니다. 중간 커밋은 막지 않지만, 유예 항목은 통과가 아니며 최종 승인·배포 전에 해소합니다.
+    --deploy(실제 배포 직전): 위에 더해 배포 대상 배치의 필수 검증 누락(deferred의 미검증 배치·browser_pending)도 종료 2로 막습니다."""
     st = load(project) if (project / STATE_REL).is_file() else {}
     act = {k: v["status"] for k, v in (st.get("packages") or {}).items() if v["status"] in ACTIVE}
+    dfr = deferred_checks(project, st) if (project / ".ai-workflow/build.json").is_file() else {}
+    if getattr(a, "deploy", False):
+        why = deploy_blockers(dfr)
+        if act or why:
+            emit({"ok": False, "error": "package_pending" if act else "deploy_not_ready",
+                  "message": "배포 준비 검사: " + ("최종 승인·finalize가 끝나지 않은 변경 패키지가 있습니다. " if act else "")
+                  + ("배포 대상의 필수 검증이 끝나지 않았습니다(유예·미검증은 통과 아님)." if why else ""),
+                  **({"packages": act} if act else {}), "blockers": why, **({"deferred": dfr} if dfr else {})}, 2)
+        emit({"ok": True, "message": "배포 준비 검사 통과: 진행 중인 변경 패키지와 배포 대상의 필수 검증 누락이 없습니다.", "deploy": True})
     if act:
-        emit({"ok": False, "error": "package_pending", "message": "최종 승인·finalize가 끝나지 않은 변경 패키지가 있어 공식 빌드·배포를 막습니다.", "packages": act}, 2)
-    emit({"ok": True, "message": "진행 중인 변경 패키지가 없습니다."})
+        emit({"ok": False, "error": "package_pending", "message": "최종 승인·finalize가 끝나지 않은 변경 패키지가 있어 공식 빌드·배포를 막습니다.", "packages": act,
+              **({"deferred": dfr} if dfr else {})}, 2)
+    emit({"ok": True, "message": "진행 중인 변경 패키지가 없습니다.", **({"deferred": dfr, "deploy_note": "미실행·유예 검증이 있습니다(통과 아님)"} if dfr else {})})
 
 
 def main() -> None:
@@ -1199,7 +1789,7 @@ def main() -> None:
             s.add_argument("--note", default="")
         if name in ("open", "amend-contract"):
             s.add_argument("--contract", required=True)
-        if name in ("amend-contract", "review", "abandon"):
+        if name in ("amend-contract", "review", "abandon", "resume"):
             s.add_argument("--reason", default="")
         if name == "plan":
             s.add_argument("--ids")
@@ -1207,8 +1797,13 @@ def main() -> None:
             s.add_argument("--unit", required=True)
         if name == "abandon":
             s.add_argument("--restore", action="store_true")
+        if name == "resume":
+            s.add_argument("--reopen", action="store_true")
+        if name == "gate":  # 실제 배포 직전 검사(일반 gate 동작·종료 코드는 그대로)
+            s.add_argument("--deploy", action="store_true")
         if name == "regression":  # 검증 단계가 요구하는 환경(예: test-pg)을 /product-build verify에 그대로 전달
             s.add_argument("--available", default="")
+            s.add_argument("--force", action="store_true")  # 유효한 검증도 모두 다시 실행(기본은 증분)
     a = ap.parse_args()
     project = Path(a.project).resolve()
     project_for_render[:] = [project]
