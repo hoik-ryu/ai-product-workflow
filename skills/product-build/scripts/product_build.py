@@ -1108,13 +1108,20 @@ def cmd_resume(a) -> None:
         protected = classify(project, run, delta, *_scope_of(pb_))["protected"]
         allowed = package_authorized_paths(project)
         unauthorized = [p for p in protected if p not in allowed]
-        if unauthorized:
+        # 오래된 체크포인트(구현 제출 시점) 이후의 보호 경로 변경에는 이 배치와 무관한 승인 작업도 섞입니다.
+        # 실패한 마지막 검증 기록의 배치 범위 트리(코드·테스트)가 지금과 같으면 배치 코드는 바뀌지 않은 것이므로
+        # 차단 대신 기록만 합니다(상태는 '검증 필요'로만 바뀌고 다시 전체 검증 필수). 범위 트리가 다르면 기존처럼 차단.
+        v_last = b.get("verification") or {}
+        scope_same = bool(v_last.get("scope_tree")) and v_last.get("run_id") == fail.get("run_id") and \
+            tree_hash(project, batch_scope_files(project, prof, pb_, b, v_last.get("case_files", []))) == v_last["scope_tree"]
+        if unauthorized and not scope_same:
             block("protected_path_changed", "마지막 체크포인트 이후 보호 경로가 승인된 변경 패키지 범위 밖에서 바뀌었습니다. 되돌린 뒤 재개하세요.",
                   paths=unauthorized)
         run.setdefault("failure_history", []).append(fail)
         run["attempts"].setdefault("verify", {"consecutive_failures": 0, "total": 0, "last": None})["consecutive_failures"] = 0
         run["confirmations"].append({"kind": "retry_failed_verify", "note": note, "at": now(), "failure": fail,
                                      "package_authorized_protected": sorted(p for p in protected if p in allowed),
+                                     **({"protected_since_checkpoint_scope_unchanged": sorted(unauthorized)} if unauthorized else {}),
                                      "package": (package_scope(project) or {}).get("id")})
         run["failure"] = None
         b["status"] = "verify_failed"
