@@ -1694,18 +1694,27 @@ def cmd_adopt_register(a) -> None:
           "next": f"verify --batch {a.batch}로 E2 증거부터 확보합니다. 목표 E3 AC는 실제 결함 수정 이력이 없으면 insufficient로 남습니다."})
 
 
+def _targets_for_cmd(project: Path, st: dict, b: dict | None, bid: str) -> dict:
+    """target·accept-fault-injection이 보는 목표 = verify가 쓰는 목표(targets_for). 배치가 없으면 빈 값."""
+    if not b:
+        return {}
+    return targets_for(project, st, profile_or_block(project), b, bid, package_scope(project))
+
+
 def cmd_target(a) -> None:
     """AC 목표 증거 수준 변경(사용자 승인 필수). 자동으로 낮추지 않습니다. 원래 목표와 변경 이력은 남습니다."""
     project = project_of(a)
     st = require_state(project)
     b = st["batches"].get(a.batch)
-    if not b or a.ac not in (b.get("ac_targets") or {}):
+    # 변경 패키지 배치는 검증과 같은 기준(패키지 계획 제안에서 다시 계산한 목표)을 씀 — 새 AC·위험 목표도 변경 대상
+    tg = _targets_for_cmd(project, st, b, a.batch)
+    if not b or a.ac not in tg:
         block("unknown_ac", f"{a.batch}의 AC 목표에 {a.ac}가 없습니다.")
     if a.level not in ("E1", "E2", "E3"):
         block("invalid_level", "목표는 E1·E2·E3 중 하나입니다.")
     if not (a.note or "").strip() or not (a.reason or "").strip():
         block("approval_statement_required", "목표 변경은 사유(--reason)와 사용자 승인 문장(--note)이 필요합니다(자동 변경 없음).")
-    cur = effective_targets(b)[a.ac]
+    cur = tg[a.ac]
     if cur == a.level:
         emit({"ok": True, "status": "unchanged", "ac": a.ac, "target": cur})
     b.setdefault("target_overrides", []).append({"ac": a.ac, "from": cur, "to": a.level, "reason": a.reason.strip(), "statement": a.note.strip(), "at": now()})
@@ -1724,7 +1733,7 @@ def cmd_accept_fi(a) -> None:
     project = project_of(a)
     st = require_state(project)
     b = st["batches"].get(a.batch)
-    if not b or a.ac not in (b.get("ac_targets") or {}):
+    if not b or a.ac not in _targets_for_cmd(project, st, b, a.batch):
         block("unknown_ac", f"{a.batch}의 AC 목표에 {a.ac}가 없습니다.")
     if not (a.note or "").strip():
         block("approval_statement_required", "결함 주입 증거 인정은 사용자 승인 문장(--note)이 필요합니다.")
