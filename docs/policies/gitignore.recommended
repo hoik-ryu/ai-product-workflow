@@ -5,7 +5,8 @@
 # - 이미지·JSON 확장자 전체를 무시하지 않습니다. 제품 자산·승인 근거·승인된 Preview는 계속 추적합니다.
 # - 엔진 TEMP 기본 경로는 저장소 밖입니다(temp-dir). 아래 규칙은 저장소 안에 생기는 임시 결과만 제외합니다.
 # - 엔진이 관리하는 제외 규칙은 각 폴더의 .gitignore에 따로 있습니다: design-explore/.gitignore(shots·compare·미선택 시안),
-#   .ai-workflow/build/.gitignore(evidence·runs·로그), .ai-workflow/tmp/.gitignore(TEMP 폴백), design-preview/.gitignore(빌드 결과).
+#   .ai-workflow/build/.gitignore(evidence·runs·로그), .ai-workflow/tmp/.gitignore(TEMP 폴백), design-preview/.gitignore(빌드 결과),
+#   .ai-workflow/changes/<CR>/runs/<run>/shots/.gitignore(화면 검증 캡처 — 엔진 v2부터. 대체된 실행은 엔진이 자동 정리).
 
 # 엔진 TEMP 폴백 경로(저장소 밖에 쓸 수 없을 때. 폴더 자체 .gitignore와 중복이지만 폴더가 지워져도 유지)
 .ai-workflow/tmp/

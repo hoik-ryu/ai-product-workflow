@@ -274,7 +274,11 @@ def s8_probe(d, root):
 
 
 def s9_prune(d):
-    """증거 정리: 기본은 계획만, 승인·현재 검증·E3 이력(고정 포함) 실행과 사본은 보존. 정리 뒤에도 모든 배치 증거 유효."""
+    """증거 정리: 기본은 계획만, 승인·현재 검증·E3 이력(고정 포함) 실행과 사본은 보존. 정리 뒤에도 모든 배치 증거 유효.
+    (최근 실패 실행 보존 수는 0으로 둡니다 — 기본 2개 보존은 artifact_lifecycle_test.py가 검증)"""
+    rt = d / "docs/build/runtime.toml"
+    rt.parent.mkdir(parents=True, exist_ok=True)
+    rt.write_text((rt.read_text(encoding="utf-8") if rt.is_file() else "") + "\n[retention]\nkeep_failed = 0\n", encoding="utf-8")
     st0 = ev_stats(d)
     code, dry = pb(d, "evidence-prune")
     st1 = ev_stats(d)

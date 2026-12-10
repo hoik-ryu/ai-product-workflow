@@ -46,7 +46,8 @@ disable-model-invocation: true
 5. **기존 미커밋 작업을 보호합니다.** `open`은 열 때의 작업 트리(패키지 전 미커밋 변경)를 스냅샷·백업합니다. `git reset --hard`, `git clean`, 조건 없는 `git restore`·`checkout`으로 되돌리지 않습니다. 되돌릴 때는 `abandon --restore`만 쓰고, 엔진이 안전하지 않다고 하면 멈추고 보고합니다.
 6. **공식 빌드·배포 전에는 `gate`를, 실제 배포 직전에는 `gate --deploy`(배포 대상의 미검증·`browser_pending`도 종료 2)를 확인합니다.** `deferred`(검증되지 않은 배치·`browser_pending`·패키지 회귀 미실행/낡음)가 있으면 통과로 보고하지 않습니다. 진행 중·finalize 중인 패키지가 있으면 종료 코드 2입니다. 계약 범위 안의 임시 빌드·테스트는 할 수 있습니다.
 7. Git staging·commit·push·reset·clean·stash를 실행하지 않습니다. 비밀값과 `.env`를 읽거나 만들지 않습니다.
-8. 사용자와의 대화와 산출물은 한국어로 씁니다. ID·파일명·상태값은 영어로 유지합니다.
+8. **사용자 확인이 필요 없고 후속 작업·최종 검증에 쓰지 않는 산출물은 목적을 달성한 직후 지웁니다.** 계약 초안·AI 자체 확인 캡처 같은 일회성 파일은 `temp-dir` 폴더에 쓰고, 사용이 끝나면 `temp-clean --release <폴더>`로 지웁니다. 최종 묶음에서 사용자에게 보여 줄 자료는 `approve-final` 전까지 지우지 않습니다. 패키지 사전 백업(`.ai-workflow/changes/<CP>/pre/`)은 엔진이 관리합니다. `finalize`·`abandon`이 상태 저장과 복원을 마친 뒤 정리하며, 작업 트리와 내용이 다른 보관본은 보관 기한(기본 14일) 동안 남깁니다. 직접 지우지 않습니다. 정리 경고는 패키지 결과에 영향을 주지 않습니다. 기준: 엔진 저장소 `docs/policies/artifact-retention.md`(v2).
+9. 사용자와의 대화와 산출물은 한국어로 씁니다. ID·파일명·상태값은 영어로 유지합니다.
 
 ## 절차
 

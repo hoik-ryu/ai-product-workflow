@@ -45,8 +45,16 @@ def head_sha(project: Path) -> str:
     return git(project, "rev-parse", "HEAD").strip()
 
 
+# 다른 Skill이 만드는 자동 생성 산출물 중 변경 판정에서 뺄 경로(정확히 이것만): 화면 검증 캡처 이미지(shots/)와 TEMP 저장소 안 폴백.
+# 같은 실행 폴더의 report.json·measure-spec.json, 계약·상태 파일, 승인 증거는 그대로 변경 판정 대상입니다.
+# 이 이미지들은 Git 제외·자동 정리 대상이라, 배치 도중 정리돼도 범위 밖 변경·base_conflict로 보이지 않게 합니다.
+GENERATED_RES = (re.compile(r"^\.ai-workflow/changes/[^/]+/runs/[^/]+/shots/"), re.compile(r"^\.ai-workflow/tmp/"))
+
+
 def _ignored(rel: str, exclude: list[str]) -> bool:
     if rel == STATE_REL or any(rel.startswith(p) for p in OWNED_PREFIXES if p.endswith("/")):
+        return True
+    if any(r.match(rel) for r in GENERATED_RES):
         return True
     parts = rel.split("/")
     return any(x in parts for x in exclude)

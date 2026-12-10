@@ -5,6 +5,10 @@
   따로 빌드하고, 로컬 HTTP(127.0.0.1)로 띄운 뒤 **사용자가 확인한 측정 명령**(`config.exploration.measure_cmd`, 지문 확인)을 실행합니다.
 - 어댑터는 사실만 기록하고(design-explore-report/v1 + `images`), 판정은 이 모듈이 합니다.
 - 측정이 실제로 끝나지 않으면(`not_run`·`invalid`) 화면 검증 완료로 기록하지 않습니다.
+- 산출물 생명주기(docs/policies/artifact-retention.md v2): 실행 폴더 `.ai-workflow/changes/<CR>/runs/<run>/`의
+  `report.json`·`measure-spec.json`은 검증 기록(Evidence)이고, `shots/`는 스스로를 무시하는 `.gitignore`(`*`)를 가진 이미지 폴더입니다
+  (Git 변경 목록에 쌓이지 않음). 대체된 실행은 `prune_change_runs`가 정리합니다 — 현재 검증·제출·승인 패치가 가리키는 실행,
+  진행 중 실행, 해결 전 실패, 최근 실패 N개는 지우지 않습니다.
 """
 from __future__ import annotations
 
@@ -24,6 +28,10 @@ from pathlib import Path
 from pd_core import PREVIEW_DIR, PREVIEW_MANIFEST, now, read_text, sha256_file
 import pd_measure as MS
 
+CHANGES_REL = ".ai-workflow/changes"
+SHOTS_DIR = "shots"
+RUNNING_MARK = ".running.json"  # shots/ 안(Git 제외): 측정 중 표시(pid). 프로세스가 없으면 중단된 실행으로 봅니다
+TERMINAL = ("approved", "cancelled")
 MEASURE_ENTRY = "__pd_measure.html"
 MEASURE_TSX = "src/__pd_measure.tsx"
 MEASURE_CONFIG = "vite.pdmeasure.config.ts"
@@ -252,8 +260,9 @@ def verify_screens(project: Path, st: dict, cid: str, screens: list[str] | None,
     if prob:
         return rec | {"status": "not_run", "reason": f"{prob}. 확인되지 않은 명령은 실행하지 않습니다"}
     run_id = f"CV{now().replace('-', '').replace(':', '').replace('T', '-')[:15]}-{uuid.uuid4().hex[:6]}"
-    rdir = project / ".ai-workflow/changes" / cid / "runs" / run_id
+    rdir = project / CHANGES_REL / cid / "runs" / run_id
     rdir.mkdir(parents=True)
+    _mark_shots(rdir, {"pid": os.getpid(), "started": now(), "cr": cid})
     tmp = Path(tempfile.mkdtemp(prefix="pd-change-measure-"))
     server = None
     try:
@@ -277,6 +286,7 @@ def verify_screens(project: Path, st: dict, cid: str, screens: list[str] | None,
             server.kill()
             server.wait()
         shutil.rmtree(tmp, ignore_errors=True)
+        _mark_shots(rdir, None)  # 측정 도구가 shots/를 지웠다 다시 만들었어도 Git 제외를 되살리고 진행 표시를 지웁니다
     rp = rdir / MS.REPORT_NAME
     rec |= {"run_id": run_id, "report": str(rp.relative_to(project)), "cmd_sha256": MS.measure_fingerprint(project, sett["cmd"])["cmd_sha256"]}
     if res == "not_run":
@@ -296,3 +306,123 @@ def verify_screens(project: Path, st: dict, cid: str, screens: list[str] | None,
     warnings = sorted({f"{x['screen']}/{x['state']}@{x['viewport']}: {w}" for x in rep["results"] for w in x["warnings"]})
     return rec | {"status": "completed", "passed": not blocking, "blocking": blocking, "warnings": warnings[:40],
                   "results": rep["results"], "measured": len(rep["results"])}
+
+
+# ---------------------------------------------------------------- 산출물 생명주기(CR 화면 검증 실행)
+def _mark_shots(rdir: Path, running: dict | None) -> None:
+    """shots/를 Git에서 제외(스스로를 무시하는 .gitignore)하고 진행 표시를 쓰거나 지웁니다. 실패해도 검증을 막지 않습니다."""
+    try:
+        d = rdir / SHOTS_DIR
+        d.mkdir(parents=True, exist_ok=True)
+        gi = d / ".gitignore"
+        if not gi.exists():
+            gi.write_text("# /product-design 화면 검증 캡처(자동 생성·재생성 가능). Git에서 제외합니다.\n*\n", encoding="utf-8")
+        if running is None:
+            (d / RUNNING_MARK).unlink(missing_ok=True)
+        else:
+            (d / RUNNING_MARK).write_text(json.dumps(running, ensure_ascii=False), encoding="utf-8")
+    except OSError:
+        pass
+
+
+def _run_running(rdir: Path) -> bool:
+    try:
+        info = json.loads((rdir / SHOTS_DIR / RUNNING_MARK).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    import pd_temp as TP
+    return TP.pid_alive(info.get("pid"))
+
+
+def _sv_run(rec) -> str | None:
+    return ((rec or {}).get("screen_verification") or {}).get("run_id") if isinstance(rec, dict) else None
+
+
+def _build_busy(project: Path) -> bool:
+    """/product-build 배치가 열려 있으면(잠금·진행·일시 정지) 추적 대상 파일(report.json 등) 삭제를 미룹니다.
+    배치 시작 기준선에 있던 파일이 사라지면 범위 밖 변경으로 보일 수 있기 때문입니다(이미지 shots/는 Git 제외라 영향 없음)."""
+    if (project / ".ai-workflow/build/lock.json").exists():
+        return True
+    try:
+        st = json.loads((project / ".ai-workflow/build.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    return any(isinstance(b, dict) and b.get("status") in ("in_progress", "paused", "reopened") for b in (st.get("batches") or {}).values())
+
+
+def prune_change_runs(project: Path, st: dict, cr_ids: list[str] | None = None, apply: bool = True, auto: bool = True) -> dict:
+    """대체된 CR 화면 검증 실행 정리. 보존: 현재 검증·제출 기록·승인 패치(사용자 확인 근거 — 이미지 포함 원본)가 가리키는 실행,
+    측정 중인 실행, 진행 중 CR에서 가장 최근 기록보다 새 실행(기록 전·진행 중; 보관 기한이 지나면 고아로 봄), 최근 실패 실행 keep_failed개.
+    삭제는 Git 인덱스에 없는 파일만, `.ai-workflow/changes/<CR>/runs/` 안에서만 합니다. 열린 Build 배치가 있으면 이미지(shots/)만 지웁니다.
+    auto=True면 [retention] auto 설정을 따릅니다. 정리 실패는 결과에만 남기고 예외를 올리지 않습니다."""
+    import time as _t
+    import pd_temp as TP
+    sett = TP.retention_settings(project)
+    out = {"ok": True, "applied": False, "removed_runs": [], "shots_only": [], "kept": {}, "bytes_removed": 0, "failed": []}
+    if auto and not sett["auto"]:
+        return out | {"skipped": "auto_disabled", "settings": {k: sett[k] for k in ("source", "errors")}}
+    items = ((st.get("changes") or {}).get("items") or {})
+    chain = ((st.get("changes") or {}).get("chain") or [])
+    approved_refs = {((x.get("screen_verification") or {}).get("run_id")) for x in chain} - {None}
+    root = project / CHANGES_REL
+    busy = _build_busy(project)
+    plan = []  # (run_dir, mode: all|shots, why)
+    now_ts = _t.time()
+    for cid in sorted(cr_ids or items):
+        cr = items.get(cid)
+        runs_dir = root / cid / "runs"
+        if not isinstance(cr, dict) or not runs_dir.is_dir():
+            continue
+        refs = set(approved_refs)
+        if cr.get("status") != "cancelled":
+            refs |= {_sv_run(cr.get("verification")), _sv_run(cr.get("submitted"))} - {None}
+        failed_ids = {h.get("run") for h in cr.get("history") or [] if h.get("event") == "verify_failed" and h.get("run")}
+        runs = sorted(d for d in runs_dir.iterdir() if d.is_dir() and not d.is_symlink())
+        newest_ref = max((d.name for d in runs if d.name in refs), default=None)
+        failed, kept = [], out["kept"].setdefault(cid, {})
+        for d in runs:
+            if d.name in refs:
+                kept[d.name] = "referenced"
+                continue
+            if _run_running(d):
+                kept[d.name] = "running"
+                continue
+            idle = now_ts - TP.last_activity(d)
+            if cr.get("status") not in TERMINAL and (newest_ref is None or d.name > newest_ref):
+                if idle < max(sett["temp_days"] * 86400, TP.GRACE_SECONDS):
+                    kept[d.name] = "pending_record"  # 아직 기록되지 않은(진행 중·방금 끝난) 실행
+                    continue
+                failed.append(d)  # 보관 기한이 지난 고아 실행: 실패(디버깅 자료)와 같은 보존 규칙
+                continue
+            if idle < TP.GRACE_SECONDS and newest_ref is None:
+                kept[d.name] = "recent"
+                continue
+            if d.name in failed_ids or not (d / MS.REPORT_NAME).is_file() or (d / SHOTS_DIR / RUNNING_MARK).exists():
+                failed.append(d)
+            else:
+                plan.append((d, "all", "superseded"))
+        failed.sort(key=lambda x: x.name, reverse=True)
+        for d in failed[:sett["keep_failed"]]:
+            kept[d.name] = "recent_failure"
+        plan += [(d, "all", "old_failure") for d in failed[sett["keep_failed"]:]]
+    if busy:
+        plan = [(d, "shots", why + "(build_busy: 기록 파일 삭제 보류)") for d, _, why in plan]
+    out["plan"] = [{"run": str(d.relative_to(project)), "mode": m, "why": w} for d, m, w in plan][:200]
+    if not apply:
+        return out
+    out["applied"] = True
+    results = []
+    for d, mode, why in plan:
+        target = d / SHOTS_DIR if mode == "shots" else d
+        r = TP.safe_remove(project, target, root)
+        results.append(r)
+        rel = str(d.relative_to(project))
+        if r["failed"]:
+            continue
+        (out["shots_only"] if mode == "shots" or r["skipped_tracked"] else out["removed_runs"]).append(rel)
+    m = TP.merge_results(results)
+    out.update(bytes_removed=m["bytes"], failed=m["failed"][:50], skipped_tracked=m["skipped_tracked"])
+    if plan:
+        TP.log_cleanup(project, {"kind": "change_runs", "removed": out["removed_runs"][:50], "shots_only": out["shots_only"][:50],
+                                 "bytes": m["bytes"], "skipped_tracked": m["skipped_tracked"], "failed": m["failed"][:20]})
+    return out

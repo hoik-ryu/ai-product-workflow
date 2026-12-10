@@ -1608,8 +1608,69 @@ def finalize(project: Path, pid: str) -> None:
     pk["finalized_at"] = now()
     log(pk, "finalized")
     save(project, st)
-    emit({"ok": True, "id": pid, "status": "approved", "steps": steps, "finalize": pk["finalize"],
+    cleanup = cleanup_package_backups(project, st, pid)
+    emit({"ok": True, "id": pid, "status": "approved", "steps": steps, "finalize": pk["finalize"], **({"artifact_cleanup": cleanup} if cleanup else {}),
           "next": "결과를 검토한 뒤 사용자가 커밋합니다(엔진은 커밋하지 않음)."})
+
+
+def cleanup_package_backups(project: Path, st: dict, only: str | None = None) -> dict | None:
+    """끝난 패키지(approved·abandoned)의 시작 전 미커밋 작업 보관본(.ai-workflow/changes/<CP>/pre/) 정리.
+    상태 저장과 복원이 끝난 뒤에만 부릅니다(중간 실패·재개 가능 상태 = finalizing·executing 등은 대상 아님).
+    - 보관본과 지금 작업 트리 내용이 같은 파일(복원됐거나 바뀌지 않음): 바로 지웁니다(정보 손실 없음)
+    - 내용이 다른 파일(패키지 이후 바뀐 사용자 작업의 원본일 수 있음): 끝난 뒤 보관 기한([retention] temp_days)이 지나면 지웁니다
+    [retention] auto=false면 아무것도 하지 않습니다. 실패는 결과로만 돌려줍니다(패키지 상태는 바꾸지 않음)."""
+    import pd_temp as TP
+    try:
+        sett = TP.retention_settings(project)
+        if not sett["auto"]:
+            return None
+        import time as _t
+        out = {"removed_files": 0, "kept_changed": [], "failed": []}
+        for pid, pk in sorted((st.get("packages") or {}).items()):
+            if (only and pid != only) or pk.get("status") not in ("approved", "abandoned"):
+                continue
+            pdir = project / WORK_DIR / pid
+            wdir = pdir / "pre"
+            if not wdir.is_dir() or wdir.is_symlink():
+                continue
+            ended = next((h.get("at") for h in reversed(pk.get("history") or []) if h.get("event") in ("finalized", "abandoned")), None)
+            try:
+                ended_ts = datetime.strptime(ended, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc).timestamp() if ended else None
+            except ValueError:
+                ended_ts = None
+            expired = ended_ts is not None and _t.time() - ended_ts > sett["temp_days"] * 86400
+            for f in sorted(x for x in wdir.rglob("*") if x.is_file() or x.is_symlink()):
+                rel = str(f.relative_to(wdir))
+                cur = project / rel
+                same = not f.is_symlink() and cur.is_file() and not cur.is_symlink() and sha256_file(cur) == sha256_file(f)
+                if same or expired:
+                    r = TP.safe_remove(project, f, wdir)
+                    out["removed_files"] += r["removed_files"]
+                    out["failed"] += r["failed"]
+                else:
+                    out["kept_changed"].append(f"{pid}:{rel}")
+            for d in sorted((x for x in wdir.rglob("*") if x.is_dir() and not x.is_symlink()), key=lambda x: len(x.parts), reverse=True):
+                try:
+                    d.rmdir()
+                except OSError:
+                    pass
+            try:
+                wdir.rmdir()
+                if [x.name for x in pdir.iterdir()] == [".gitignore"]:
+                    (pdir / ".gitignore").unlink()
+                    pdir.rmdir()
+            except OSError:
+                pass
+        if out["removed_files"] or out["failed"]:
+            TP.log_cleanup(project, {"kind": "package_backup", "removed": out["removed_files"], "kept_changed": out["kept_changed"][:20],
+                                     "failed": out["failed"][:20]})
+        if not (out["removed_files"] or out["failed"] or out["kept_changed"]):
+            return None
+        if out["kept_changed"]:
+            out["note"] = f"작업 트리와 내용이 다른 보관본은 끝난 뒤 {sett['temp_days']}일 동안 보관합니다(사용자 작업 원본일 수 있음)"
+        return out
+    except Exception as e:  # noqa: BLE001 — 정리 실패 격리(패키지 결과에 영향 없음)
+        return {"warning": "artifact_cleanup_failed", "error": f"{type(e).__name__}: {e}"[:200]}
 
 
 def save_step(project: Path, pid: str, name: str, done: bool, detail) -> None:
@@ -1722,13 +1783,16 @@ def cmd_abandon(project: Path, a) -> None:
     pk["status"] = "abandoned"
     log(pk, "abandoned", reason=a.reason.strip()[:200], restored=restored)
     save(project, st)
+    cleanup = cleanup_package_backups(project, st, pk["id"])
     emit({"ok": True, "id": pk["id"], "status": "abandoned", "restored": restored, "skipped": skipped, "design_cr_cancel": design_cancel,
+          **({"artifact_cleanup": cleanup} if cleanup else {}),
           "kept_preexisting_uncommitted": sorted(pk["base"]["dirty"]),
           "note": "기존 승인 기록은 바뀐 적이 없습니다. 패키지 기준으로 한 Build 검증은 stale이 됩니다. 남은 파일 차이는 사용자가 검토합니다."})
 
 
 def cmd_status(project: Path, a) -> None:
     st = load(project)
+    cleanup_package_backups(project, st)  # 끝난 패키지의 보관 기한 지난 보관본(상태 파일은 쓰지 않음)
     if a.id:
         pk = get_pkg(st, a.id)
         emit({"ok": True, "package": pk})

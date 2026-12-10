@@ -604,6 +604,50 @@ def package_authorized_paths(project: Path) -> set[str]:
     return ok
 
 
+def officially_approved_paths(project: Path, paths: list[str]) -> set[str]:
+    """보호 경로 중 지금 내용이 소유 Skill의 공식 승인 기록과 일치하는 것(읽기 전용 판정, 커밋 여부와 무관):
+    - docs/planning/*: 기획 게이트 통과(승인본 또는 진행 중 패키지 기획 제안)이고 그 해시와 같음
+    - docs/design/*: 단계 승인 기록의 해시(승인 패치 체인 적용 후)와 같음
+    - design-preview/*: 프리뷰 단계가 승인 상태이고 product-design 교차 검증에 프리뷰 문제가 없음(트리 해시 = 승인 해시)
+    - state.yaml·design.json: 소유 Skill의 판정(기획 게이트·디자인 교차 검증)이 승인 기록과 일치한다고 보고함
+    그 밖(디자인 탐색·백업·메모 등 승인 대상이 아닌 보호 경로)은 포함하지 않습니다."""
+    from pb_core import WORKFLOW_STATE_REL, _approved_record, read_design_state, read_gate
+    paths = [p for p in paths if p]
+    if not paths:
+        return set()
+    gate = read_gate(project)
+    dinfo = design_info(project) if (project / DESIGN_STATE_REL).exists() else {"present": False}
+    bad = {x.get("stage") for x in (dinfo.get("problems") or []) if x.get("kind") != "pending_change"}
+    approved: dict[str, str] = {}
+    if dinfo.get("present"):
+        raw = read_design_state(project)
+        for stg in ("ux_planning", "ux_spec", "design_direction", "preview"):
+            approved.update({k: v for k, v in ((_approved_record(raw, stg) or {}).get("hashes") or {}).items() if isinstance(v, str)})
+        for amd in design_chain_raw(project):
+            for rel, pair in (amd.get("file_transitions") or {}).items():
+                if isinstance(pair, list) and len(pair) == 2:
+                    approved[rel] = pair[1]
+    preview_ok = (dinfo.get("stages") or {}).get("preview", {}).get("status") == "approved" and "preview" not in bad
+    out = set()
+    for rel in paths:
+        if rel.startswith("docs/planning/"):
+            if gate.get("ok") and (gate.get("planning_hashes") or {}).get(rel) == sha_file(project / rel):
+                out.add(rel)
+        elif rel.startswith("docs/design/"):
+            if rel in approved and approved[rel] == sha_file(project / rel):
+                out.add(rel)
+        elif rel.startswith("design-preview/"):
+            if preview_ok:
+                out.add(rel)
+        elif rel == WORKFLOW_STATE_REL:
+            if gate.get("ok"):
+                out.add(rel)
+        elif rel == DESIGN_STATE_REL:
+            if dinfo.get("present") and not bad and dinfo.get("stages"):
+                out.add(rel)
+    return out
+
+
 def package_owned_dirty(project: Path, st: dict, pkg: dict, dirty: dict) -> set[str]:
     """(변경 패키지) 지금 미커밋인 파일 중 이 패키지가 만든 것으로 증명되는 파일(읽기 전용 판정):
     이 패키지 진행 중 시작한 다른 배치 실행이 제출(batch-submit)한 내용과 지금 해시가 같은 파일, 또는 패키지 제안·제출된 디자인 변경과 같은 파일.
@@ -652,8 +696,24 @@ def ensure_package_batch(project: Path, st: dict, bid: str) -> bool:
     return True
 
 
-def entry_checks(project: Path, st: dict, batch_id: str, prof: dict) -> tuple[dict, dict, dict]:
-    """실행 진입 공통 검사: 계획 승인·계획 파일 해시·입력 기준선·배치 존재·선행 배치·디자인 기준(waiver). (배치 상태, 계획 배치, dinfo)"""
+def package_regression_failure(b: dict | None, batch_id: str, pkg: dict | None) -> bool:
+    """활성 변경 패키지의 회귀 검증만 연속 실패해 멈춘 배치인가(재작업·구현 재개가 아님).
+    조건(모두): 구현 제출 뒤 최종 검증(step verify)만 한도까지 실패한 failed 배치 · 그 실패한 검증 기록에 이 패키지 표식이 붙음
+    (패키지 기준 회귀 검증에서 실패) · 패키지 재작업(rework) 배치가 아님. 계약 회귀(regression) 배치와 엔진이 영향 범위로 회귀한 배치 모두 해당."""
+    if not (b and pkg):
+        return False
+    run = b.get("run") or {}
+    fail = run.get("failure") or {}
+    v = b.get("verification") or {}
+    return (b.get("status") == "failed" and bool(run.get("submitted")) and fail.get("step") == "verify"
+            and bool(fail.get("run_id")) and v.get("run_id") == fail.get("run_id")
+            and v.get("package") == pkg["id"] and batch_id not in pkg["rework"])
+
+
+def entry_checks(project: Path, st: dict, batch_id: str, prof: dict, regression_recovery: bool = False) -> tuple[dict, dict, dict]:
+    """실행 진입 공통 검사: 계획 승인·계획 파일 해시·입력 기준선·배치 존재·선행 배치·디자인 기준(waiver). (배치 상태, 계획 배치, dinfo)
+    regression_recovery: resume --retry-failed --reverify(사용자 결정)로 패키지 회귀 실패를 '검증 필요'로만 되돌릴 때. 이때에 한해
+    package_regression_failure()인 배치는 패키지 범위 밖이어도 package_active로 막지 않습니다(코드 재개·범위 확장 아님, 나머지 검사는 그대로)."""
     gate = require_planning(project)
     p = st["plan"]
     if p["status"] != "approved":
@@ -663,7 +723,7 @@ def entry_checks(project: Path, st: dict, batch_id: str, prof: dict) -> tuple[di
     if modified:
         block("plan_modified", "승인된 계획 파일이 바뀌었습니다.", paths=modified)
     pkg = package_scope(project)
-    if pkg and batch_id not in pkg["batches"]:
+    if pkg and batch_id not in pkg["batches"] and not (regression_recovery and package_regression_failure(st["batches"].get(batch_id), batch_id, pkg)):
         block("package_active", f"변경 패키지 {pkg['id']}가 진행 중입니다. 패키지 범위 밖 배치({batch_id})는 패키지가 끝난 뒤 진행합니다(기획·디자인 기준이 임시 상태).")
     if pkg and pkg["status"] != "executing":
         block("package_not_executing", f"변경 패키지 {pkg['id']}가 {pkg['status']} 상태라 구현을 진행하지 않습니다.")
@@ -1087,8 +1147,17 @@ def cmd_resume(a) -> None:
     b = st["batches"][bid]
     run = b["run"]
     pb_ = read_plan_batch(project, bid)
-    entry_checks(project, st, bid, prof)  # 계획·입력 기준선이 그대로인지(바뀌었으면 재개하지 않음), 차단 정책 포함
     note = (a.note or "").strip()
+    # 패키지 회귀 실패 복구: 사용자 결정(--retry-failed --reverify --note)이 있고 활성 패키지의 회귀 검증에서만 실패한 배치일 때에 한해
+    # 패키지 범위 밖이어도 아래 0)의 '검증 필요로 되돌리기'만 허용합니다(코드 재개·재작업·범위 확장은 기존처럼 package_active).
+    pkg_r = package_scope(project)
+    regression_recovery = bool(getattr(a, "reverify", False) and a.retry_failed and note and pkg_r and bid not in pkg_r["batches"]
+                               and package_regression_failure(b, bid, pkg_r))
+    entry_checks(project, st, bid, prof, regression_recovery=regression_recovery)  # 계획·입력 기준선이 그대로인지(바뀌었으면 재개하지 않음), 차단 정책 포함
+    if regression_recovery:
+        lk = read_lock(project)  # 다른 배치가 실행 중이면 그 배치의 잠금을 존중(복구도 하지 않음)
+        if isinstance(lk, dict) and lk.get("batch") != bid and st["batches"].get(lk.get("batch"), {}).get("status") == "in_progress":
+            block("active_batch_exists", f"다른 배치({lk.get('batch')})가 실행 중입니다. 그 배치를 끝내거나 멈춘 뒤 복구하세요(동시 실행은 한 배치).", lock=lk)
     # 0) 구현을 제출한 뒤 '최종 검증'만 연속 실패해 failed가 된 배치(예: 회귀 재검증): 코드 작업을 다시 열지 않을 때는
     #    사용자 결정(--retry-failed --reverify --note)으로 '검증 필요(verify_failed)'로만 되돌립니다. --reverify가 없으면 기존처럼 구현을 다시 엽니다. 실패 횟수 한도 정책은 그대로이고,
     #    실패 기록은 failure_history에 보존하며, verified·approved로는 절대 바꾸지 않습니다(다시 verify 필수).
@@ -1109,23 +1178,27 @@ def cmd_resume(a) -> None:
         allowed = package_authorized_paths(project)
         unauthorized = [p for p in protected if p not in allowed]
         # 오래된 체크포인트(구현 제출 시점) 이후의 보호 경로 변경에는 이 배치와 무관한 승인 작업도 섞입니다.
-        # 실패한 마지막 검증 기록의 배치 범위 트리(코드·테스트)가 지금과 같으면 배치 코드는 바뀌지 않은 것이므로
-        # 차단 대신 기록만 합니다(상태는 '검증 필요'로만 바뀌고 다시 전체 검증 필수). 범위 트리가 다르면 기존처럼 차단.
+        # 실패한 마지막 검증 기록의 배치 범위 트리(코드·테스트)가 지금과 같고(배치 코드 불변) 그 변경이 소유 Skill의
+        # 공식 승인 기록과 일치하면 차단 대신 기록만 합니다(상태는 '검증 필요'로만 바뀌고 다시 전체 검증 필수).
+        # 승인 근거가 없는 보호 경로 변경(승인 없는 문서 수정·탐색 메모 등)은 커밋 여부·범위와 관계없이 기존처럼 차단합니다.
         v_last = b.get("verification") or {}
         scope_same = bool(v_last.get("scope_tree")) and v_last.get("run_id") == fail.get("run_id") and \
             tree_hash(project, batch_scope_files(project, prof, pb_, b, v_last.get("case_files", []))) == v_last["scope_tree"]
-        if unauthorized and not scope_same:
+        official = officially_approved_paths(project, unauthorized) if scope_same else set()
+        if any(p not in official for p in unauthorized):
             block("protected_path_changed", "마지막 체크포인트 이후 보호 경로가 승인된 변경 패키지 범위 밖에서 바뀌었습니다. 되돌린 뒤 재개하세요.",
-                  paths=unauthorized)
+                  paths=[p for p in unauthorized if p not in official])
         run.setdefault("failure_history", []).append(fail)
         run["attempts"].setdefault("verify", {"consecutive_failures": 0, "total": 0, "last": None})["consecutive_failures"] = 0
         run["confirmations"].append({"kind": "retry_failed_verify", "note": note, "at": now(), "failure": fail,
                                      "package_authorized_protected": sorted(p for p in protected if p in allowed),
                                      **({"protected_since_checkpoint_scope_unchanged": sorted(unauthorized)} if unauthorized else {}),
+                                     **({"package_regression_recovery": True} if regression_recovery else {}),
                                      "package": (package_scope(project) or {}).get("id")})
         run["failure"] = None
         b["status"] = "verify_failed"
-        add_history(st, "batch", "retry_verify", None, f"{bid}: 제출 이후 검증 실패 → 검증 필요로 복구(코드 재개 없음) — {note[:120]}")
+        add_history(st, "batch", "retry_verify", None, f"{bid}: 제출 이후 검증 실패 → 검증 필요로 복구(코드 재개 없음)"
+                    + (f"(패키지 {pkg_r['id']} 회귀 실패 복구)" if regression_recovery else "") + f" — {note[:120]}")
         save_state(project, st)
         emit({"ok": True, "status": "verify_failed", "batch": bid, "next": f"verify --batch {bid}(필수 검증 다시 실행)"})
     # 1) 잠금
@@ -1437,8 +1510,9 @@ def cmd_package_finalize(a) -> None:
     if skipped:
         add_history(st, "batch", "package_approval_skipped", None, f"{a.package}: 기존 승인 차단 항목으로 승인하지 않은 회귀 배치 {', '.join(x['batch'] for x in skipped)}")
         save_state(project, st)
+    cleanup = auto_prune(project, st, None)  # 패키지 마무리: 전체 범위(사본·공유 결과 포함, 실행 중인 검증이 없을 때만)
     emit({"ok": True, "status": "finalized", "package": a.package, "plan_steps": steps, "approved": recorded, "approval_carried": carried,
-          "approval_skipped": skipped, "plan_baseline": plan_carry})
+          "approval_skipped": skipped, "plan_baseline": plan_carry, **({"artifact_cleanup": cleanup} if cleanup else {})})
 
 
 def carry_plan_baseline(project: Path, st: dict, pid: str, note: str, bundle: dict) -> dict | None:
@@ -1655,7 +1729,8 @@ def cmd_approve_batch(a, project: Path, st: dict) -> None:
     b["status"] = "approved"
     add_history(st, "batch", "approved", None, f"{a.batch}: {a.note.strip()[:200]}")
     save_state(project, st)
-    emit({"ok": True, "status": "approved", "batch": a.batch, "run_id": v["run_id"],
+    cleanup = auto_prune(project, st, [a.batch])
+    emit({"ok": True, "status": "approved", "batch": a.batch, "run_id": v["run_id"], **({"artifact_cleanup": cleanup} if cleanup else {}),
           "note": "최종 사용자 승인으로 기록했습니다(자동 검증과 별개). 이후 범위 코드가 바뀌면 승인 기록은 남기고 무효로 표시합니다."})
 
 
@@ -1920,6 +1995,9 @@ def cmd_verify(a) -> None:
             out["next"] = ("재시도 한도 초과: 사용자 결정 후 resume --retry-failed --note" if b["status"] == "failed"
                            else "원인을 고치려면 resume --batch로 다시 열어 수정 → batch-submit → verify")
     save_state(project, st)
+    cleanup = auto_prune(project, st, [a.batch])
+    if cleanup:
+        out["artifact_cleanup"] = cleanup
     emit(out, 0 if (ok or probe) else 2)
 
 
@@ -1932,7 +2010,9 @@ def cmd_progress(a) -> None:
 
 
 def _evidence_refs(project: Path, st: dict) -> tuple[set[str], set[str]]:
-    """보존해야 할 실행 ID와 내용 주소 사본(blob): 현재 검증·승인·확인 실행·재시도 기록·E3 이력과 고정 증거(pinned)."""
+    """보존해야 할 실행 ID와 내용 주소 사본(blob): 현재 검증·승인·재시도 기록·실패 기록·E3 이력과 고정 증거(pinned).
+    구현 중 확인 실행(probe)은 배치가 검증 완료(verified·approved) 전일 때만 보존합니다 — 그 뒤에는 E3 이력·고정 증거가 가리키는
+    실행만 근거이고, 나머지 확인 실행은 중간 산출물입니다(실패한 것은 최근 keep_failed개를 디버깅용으로 남김)."""
     runs: set[str] = set()
     blobs: set[str] = set()
     for b in (st.get("batches") or {}).values():
@@ -1940,7 +2020,8 @@ def _evidence_refs(project: Path, st: dict) -> tuple[set[str], set[str]]:
         runs.add(v.get("run_id"))
         runs |= {x.get("run_id") for x in b.get("approvals") or []}
         r = b.get("run") or {}
-        runs |= {x.get("run_id") for x in r.get("probes") or []}
+        if b.get("status") not in DONE_STATES:
+            runs |= {x.get("run_id") for x in r.get("probes") or []}
         runs |= {((x or {}).get("last") or {}).get("run_id") for x in (r.get("attempts") or {}).values()}
         runs.add((r.get("failure") or {}).get("run_id"))
     for h in (st.get("case_history") or {}).values():
@@ -1953,17 +2034,53 @@ def _evidence_refs(project: Path, st: dict) -> tuple[set[str], set[str]]:
     return runs, blobs
 
 
-def cmd_evidence_prune(a) -> None:
-    """대체된 검증 실행 증거 정리(기본: 계획만 보여 줌). 지우지 않는 것: 현재 검증·승인·확인 실행·재시도 기록이 가리키는 실행,
-    E3 이력과 고정 증거(pinned)의 실행·테스트 사본, 그 실행이 공유 결과로 가리키는 다른 실행, 실행 중인 실행. --apply일 때만 지웁니다."""
-    import shutil as _sh
-    project = project_of(a)
-    st = require_state(project)
+def _run_failed(d: Path) -> bool:
+    """디버깅 보존 규칙을 적용할 실패 실행: run.json 없음(중단·기록 전 종료)·무효 실행·통과하지 않은 단계가 있음·중단 표시."""
+    if (d / "INTERRUPTED.json").exists() or (d / "RUNNING.json").exists():
+        return True
+    try:
+        body = json.loads((d / "run.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return True
+    return not body.get("valid", False) or any((x or {}).get("status") not in ("passed", "skipped", "not_applicable") for x in body.get("steps") or [])
+
+
+def prune_evidence(project: Path, st: dict, apply: bool, batches: list[str] | None = None, auto: bool = False) -> dict:
+    """대체된 검증 실행 증거 정리(evidence-prune과 자동 정리가 함께 씀). 지우지 않는 것:
+    - 현재 검증·승인·확인 실행·재시도 기록·실패 기록이 가리키는 실행, E3 이력과 고정 증거(pinned)의 실행·테스트 사본,
+      그 실행이 공유 결과로 가리키는 다른 실행, 실행 중인 실행(프로세스 확인)
+    - 배치별 가장 최근 실패 실행 keep_failed개(디버깅 자료, [retention] keep_failed, 기본 2) — 중단된 실행도 실패로 셉니다
+    - 그 배치의 가장 최근 기록보다 새 실행 중 마지막 활동이 유예 시간(10분) 안인 것(기록 직전 실행)
+    batches를 주면 그 배치 폴더의 실행만 지웁니다(사본·공유 결과는 전체 정리 때만, 실행 중인 실행이 없을 때만).
+    삭제는 증거 폴더 안·Git 인덱스에 없는 파일만, 실패는 예외 대신 결과(failed)로 돌려줍니다(다시 실행하면 재시도)."""
+    import time as _t
+    sett = TP.retention_settings(project)
     keep_runs, keep_blobs = _evidence_refs(project, st)
     ev_root = project / PV.EVIDENCE_REL
-    run_dirs = {p.name: p for p in ev_root.glob("*/runs/*") if p.is_dir()}
+    run_dirs = {p.name: p for p in ev_root.glob("*/runs/*") if p.is_dir() and not p.is_symlink()}
     keep_dirs = {run_dirs[r] for r in keep_runs if r in run_dirs}
-    keep_dirs |= {project / r["run_dir"] for r in PV.running_runs(project) if r["state"] == "running"}
+    recorded = set(keep_dirs)  # 상태 파일에 기록된 실행(가장 최근 기록 판단 기준 — 실행 중 실행은 제외)
+    live = PV.running_runs(project)
+    keep_dirs |= {project / r["run_dir"] for r in live if r["state"] == "running"}
+    reasons: dict[str, str] = {}
+    now_ts = _t.time()
+    by_batch: dict[str, list[Path]] = {}
+    for d in run_dirs.values():
+        by_batch.setdefault(d.parent.parent.name, []).append(d)
+    for bid, ds in by_batch.items():
+        newest_ref = max((d.name for d in ds if d in recorded), default=None)
+        failed = []
+        for d in sorted(ds, key=lambda x: x.name, reverse=True):
+            if d in keep_dirs:
+                continue
+            if (newest_ref is None or d.name > newest_ref) and now_ts - TP.last_activity(d) < TP.GRACE_SECONDS:
+                keep_dirs.add(d)
+                reasons[d.name] = "pending_record"
+            elif _run_failed(d):
+                failed.append(d)
+        for d in failed[:sett["keep_failed"]]:
+            keep_dirs.add(d)
+            reasons[d.name] = "recent_failure"
     changed = True
     while changed:  # 보존 실행이 공유 결과(다른 실행의 리포트·로그)나 사본을 가리키면 그것도 보존
         changed = False
@@ -1982,27 +2099,56 @@ def cmd_evidence_prune(a) -> None:
                     if m and m.group(1) in run_dirs and run_dirs[m.group(1)] not in keep_dirs:
                         keep_dirs.add(run_dirs[m.group(1)])
                         changed = True
+    scoped = batches is not None
+    drop = sorted(d for d in run_dirs.values() if d not in keep_dirs and (not scoped or d.parent.parent.name in batches))
+    full_ok = not scoped and not any(r["state"] == "running" for r in live)
+    blob_drop = sorted(p for p in (project / PV.BLOBS_REL).glob("*") if str(p.relative_to(project)) not in keep_blobs) if full_ok else []
+    shared_drop = sorted(p for p in (project / PV.SHARE_REL).glob("*") if p.is_dir()) if full_ok else []
+    total = sum(TP.tree_size(x) for x in drop + blob_drop + shared_drop)
+    kept = sum(TP.tree_size(x) for x in keep_dirs if not scoped or x.parent.parent.name in batches)
+    out = {"ok": True, "applied": bool(apply), "scope": batches or "all",
+           "remove": {"runs": [str(x.relative_to(project)) for x in drop][:200], "runs_count": len(drop), "blobs": len(blob_drop), "shared_sets": len(shared_drop)},
+           "bytes": {"remove": total, "keep_runs": kept}, "kept_runs": len(keep_dirs),
+           "kept_reasons": {k: v for k, v in reasons.items() if not scoped or run_dirs[k].parent.parent.name in batches},
+           "keep_failed": sett["keep_failed"]}
+    if apply and (drop or blob_drop or shared_drop):
+        res = TP.merge_results([TP.safe_remove(project, x, ev_root) for x in drop + blob_drop + shared_drop])
+        out.update(bytes_removed=res["bytes"], failed=res["failed"][:50], skipped_tracked=res["skipped_tracked"])
+        TP.log_cleanup(project, {"kind": "build_evidence", "auto": auto, "scope": batches or "all", "runs": len(drop), "blobs": len(blob_drop),
+                                 "shared": len(shared_drop), "bytes": res["bytes"], "failed": res["failed"][:20]})
+    return out
 
-    def size(p: Path) -> int:
-        return sum(f.stat().st_size for f in p.rglob("*") if f.is_file()) if p.is_dir() else (p.stat().st_size if p.exists() else 0)
-    drop = sorted(d for d in run_dirs.values() if d not in keep_dirs)
-    blob_drop = sorted(p for p in (project / PV.BLOBS_REL).glob("*") if str(p.relative_to(project)) not in keep_blobs)
-    shared_drop = sorted(p for p in (project / PV.SHARE_REL).glob("*") if p.is_dir())
-    total = sum(size(x) for x in drop + blob_drop + shared_drop)
-    kept = sum(size(x) for x in keep_dirs)
-    out = {"ok": True, "applied": bool(a.apply), "remove": {"runs": [str(x.relative_to(project)) for x in drop][:200], "runs_count": len(drop),
-                                                           "blobs": len(blob_drop), "shared_sets": len(shared_drop)},
-           "bytes": {"remove": total, "keep_runs": kept}, "kept_runs": len(keep_dirs)}
+
+def auto_prune(project: Path, st: dict, batches: list[str] | None) -> dict | None:
+    """상태 저장 뒤 자동 정리([retention] auto, 기본 켜짐). 정리 실패는 경고로만 돌려주고 이미 저장된 검증·승인 결과를 바꾸지 않습니다.
+    build.json은 쓰지 않습니다(정리 기록은 저장소 밖 CLEANUP.jsonl). 정리할 것이 없으면 None."""
+    try:
+        if not TP.retention_settings(project)["auto"]:
+            return None
+        r = prune_evidence(project, st, True, batches, auto=True)
+    except Exception as e:  # noqa: BLE001 — 정리 실패 격리
+        return {"warning": "artifact_cleanup_failed", "error": f"{type(e).__name__}: {e}"[:200], "retry": "다음 verify·approve 또는 evidence-prune --apply"}
+    if not (r["remove"]["runs_count"] or r["remove"]["blobs"] or r["remove"]["shared_sets"] or r.get("failed")):
+        return None
+    out = {"removed_runs": r["remove"]["runs_count"], "blobs": r["remove"]["blobs"], "bytes_removed": r.get("bytes_removed", 0)}
+    if r.get("failed"):
+        out |= {"warning": "artifact_cleanup_partial", "failed": r["failed"][:5], "retry": "다음 정리 때 다시 시도합니다"}
+    return out
+
+
+def cmd_evidence_prune(a) -> None:
+    """대체된 검증 실행 증거 정리(기본: 계획만 보여 줌, --apply일 때만 지움). 보존 규칙은 prune_evidence를 봅니다.
+    verify·approve·package-finalize 뒤에는 같은 규칙의 자동 정리가 실행됩니다([retention] auto=false면 끔)."""
+    project = project_of(a)
+    st = require_state(project)
+    out = prune_evidence(project, st, bool(a.apply), [a.batch] if getattr(a, "batch", None) else None)
     if a.apply:
-        for x in drop + shared_drop:
-            _sh.rmtree(x, ignore_errors=True)
-        for x in blob_drop:
-            x.unlink(missing_ok=True)
-        add_history(st, "build", "evidence_pruned", None, f"대체된 실행 {len(drop)}개·사본 {len(blob_drop)}개 정리({total} bytes), 보존 {len(keep_dirs)}개")
+        add_history(st, "build", "evidence_pruned", None, f"대체된 실행 {out['remove']['runs_count']}개·사본 {out['remove']['blobs']}개 정리"
+                                                           f"({out.get('bytes_removed', 0)} bytes), 보존 {out['kept_runs']}개")
         save_state(project, st)
     else:
-        out["next"] = "목록을 확인한 뒤 evidence-prune --apply로 정리합니다(승인·E3 근거 실행은 대상이 아님)"
-    emit(out)
+        out["next"] = "목록을 확인한 뒤 evidence-prune --apply로 정리합니다(승인·E3 근거 실행·최근 실패 실행은 대상이 아님)"
+    emit(out, 0 if not out.get("failed") else 2)
 
 
 def cmd_ac_report(a) -> None:
@@ -2794,6 +2940,11 @@ def cmd_evidence_manual(a) -> None:
                 block("invalid_arguments", f"근거 파일 {f}은 저장소 안의 있는 파일이어야 합니다.")
             if U.is_preview(f) or is_protected(f):
                 block("protected_path", f"{f}는 디자인 프리뷰·보호 경로입니다(구현 결과의 근거가 아님).")
+            nf = os.path.normpath(f)
+            if nf.startswith((TP.REPO_FALLBACK_REL + os.sep, PV.BLOBS_REL + os.sep, PV.SHARE_REL + os.sep)) \
+                    or re.match(rf"{re.escape(PV.EVIDENCE_REL)}/[^/]+/runs/", nf):  # 자동 정리 대상 경로만(evidence/manual 등은 허용)
+                block("temp_path_evidence", f"{f}는 자동 정리되는 TEMP·실행 증거 경로입니다. 수동 증거(EM)는 승인 근거로 보존돼야 하므로 "
+                      "Git이 추적하는 저장소 안 위치로 복사한 뒤 등록합니다.")
             files.append(UV.em_file_record(project, f))
         uplan, umap = _ui_inputs(project, a.batch)
         screens = sorted({x.rsplit("-", 1)[0] for x in states})
@@ -2992,6 +3143,15 @@ def cmd_temp_dir(a) -> None:
         block(e.code, e.message)
 
 
+def cmd_temp_clean(a) -> None:
+    """TEMP 실행 폴더 정리: --release <폴더>(사용 완료 즉시 삭제) 또는 보관 기한이 지난 고아 폴더(기본 목록만, --apply로 삭제).
+    보관 표시·사용 중·상태 파일이 참조하는 폴더는 지우지 않습니다. build.json·증거 경로는 쓰지 않습니다(docs/policies/artifact-retention.md)."""
+    try:
+        emit(TP.clean_cli(Path(a.project), a.apply, a.days, a.release))
+    except TP.TempPathError as e:
+        block(e.code, e.message)
+
+
 def cmd_ui_guard(a) -> None:
     """일상 개발(T0~T2)의 읽기 전용 UI 경량 검사. 배치·계획·커밋 없이 실행하고 아무것도 쓰지 않습니다(reference/ui.md §9)."""
     os.environ["GIT_OPTIONAL_LOCKS"] = "0"  # git status·diff가 index를 갱신하지 않도록(하위 프로세스에도 적용)
@@ -3070,7 +3230,7 @@ def main() -> None:
     s.add_argument("--share", default="")  # 같은 회귀 실행 ID(/product-change regression이 넘김): runtime.toml [share] 단계 결과 공유
     s = add("ac-report", cmd_ac_report); s.add_argument("--batch")
     add("progress", cmd_progress)
-    s = add("evidence-prune", cmd_evidence_prune); s.add_argument("--apply", action="store_true")
+    s = add("evidence-prune", cmd_evidence_prune); s.add_argument("--apply", action="store_true"); s.add_argument("--batch")
     add("impact", cmd_impact)
     s = add("ledger", cmd_ledger); s.add_argument("action", choices=("list", "add", "sync", "dismiss")); s.add_argument("--type", choices=tuple(L.TYPES))
     s.add_argument("--status"); s.add_argument("--batch"); s.add_argument("--title", default=""); s.add_argument("--desc", default="")
@@ -3110,6 +3270,8 @@ def main() -> None:
     s = add("temp-dir", cmd_temp_dir)
     s.add_argument("--purpose"); s.add_argument("--keep", action="store_true"); s.add_argument("--note", default="")
     s.add_argument("--location", choices=("auto", "outside", "repo"), default="auto"); s.add_argument("--mark-keep")
+    s = add("temp-clean", cmd_temp_clean)
+    s.add_argument("--apply", action="store_true"); s.add_argument("--days", type=int); s.add_argument("--release")
     a = ap.parse_args()
     try:
         a.fn(a)

@@ -74,7 +74,7 @@ def main() -> None:
     check("design: 프로젝트·용도·실행 단위 구조", d.parent.name == "preview-review" and d.parent.parent.name == "runs"
           and d.parent.parent.parent.name == o.get("project_key"), d)
     meta = json.loads((d / "RUN.json").read_text(encoding="utf-8"))
-    check("design: RUN.json 메타(TEMP·보관 기간 미설정)", meta.get("class") == "TEMP" and meta.get("retention_days") is None
+    check("design: RUN.json 메타(TEMP·보관 기한 기본 14일)", meta.get("class") == "TEMP" and meta.get("retention_days") == 14
           and meta.get("format") == "ai-workflow-temp-run/v1", meta)
     (d / "shot.png").write_bytes(b"\x89PNG fake")
     check("design: 저장소 Git 변경 없음", git(proj, "status", "--porcelain", "--untracked-files=all") == "", git(proj, "status", "--porcelain"))

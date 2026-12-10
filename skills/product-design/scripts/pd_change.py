@@ -1579,8 +1579,10 @@ def _package_finalize_cmd(project: Path, st: dict, a) -> None:
         if not chk["ok"]:
             raise RuntimeError(f"패키지 공식화 후 체인 검사 실패: {chk['errors']}")
         save_state(project, st)
+    cleanup = _artifact_cleanup(project, st, [cr["id"]]) if cr else None
     emit({"ok": True, "status": "finalized", "package": a.package, "amendment": (cr or {}).get("amendment"),
-          "based_on": st["based_on"].get("planning_revision"), "inherited": bundle.get("stages_inherited")})
+          "based_on": st["based_on"].get("planning_revision"), "inherited": bundle.get("stages_inherited"),
+          **({"artifact_cleanup": cleanup} if cleanup else {})})
 
 
 def _open_cmd(project: Path, st: dict, a) -> None:
@@ -1913,6 +1915,22 @@ def _asset_rights_errors(project: Path, st: dict, cr: dict, succ: dict) -> list[
     return errs
 
 
+def _artifact_cleanup(project: Path, st: dict, ids: list[str] | None) -> dict | None:
+    """상태 저장 뒤 대체된 화면 검증 실행 자동 정리(docs/policies/artifact-retention.md v2). 정리 실패는 경고로만 돌려주며
+    이미 저장된 검증·승인 결과를 바꾸지 않습니다. 정리할 것이 없으면 None."""
+    import pd_screens as SCR
+    try:
+        r = SCR.prune_change_runs(project, st, ids)
+    except Exception as e:  # noqa: BLE001 — 정리 실패 격리
+        return {"warning": "artifact_cleanup_failed", "error": f"{type(e).__name__}: {e}"[:200], "retry": "다음 change verify·approve 또는 artifact-clean --apply"}
+    if not (r.get("removed_runs") or r.get("shots_only") or r.get("failed")):
+        return None
+    out = {"removed_runs": len(r["removed_runs"]), "shots_only": len(r["shots_only"]), "bytes_removed": r["bytes_removed"]}
+    if r.get("failed"):
+        out |= {"warning": "artifact_cleanup_partial", "failed": r["failed"][:5], "retry": "다음 정리 때 다시 시도합니다"}
+    return out
+
+
 def _verify_cmd(project: Path, st: dict, a) -> None:
     from pd_core import preview_build
     from pd_theme import preview_check
@@ -1967,10 +1985,13 @@ def _verify_cmd(project: Path, st: dict, a) -> None:
                            if path_now == "direct" else {"status": "not_applicable", "reason": "프리뷰 파일 변경 없음"}),
                           **({"design_path": path_now} if path_now else {})}
     cr["status"] = "verified" if result == "pass" else "in_progress"
-    cr["history"].append({"at": now(), "event": "verified" if result == "pass" else "verify_failed"})
+    cr["history"].append({"at": now(), "event": "verified" if result == "pass" else "verify_failed",
+                          **({"run": screen_rec["run_id"]} if (screen_rec or {}).get("run_id") else {})})
     save_state(project, st)
+    cleanup = _artifact_cleanup(project, st, [cr["id"]])
     emit({"ok": result == "pass", "id": cr["id"], "result": result, "checks": checks, "steps": steps,
-          "screens": cr["scope"].get("screens"), "next": f"change submit --id {cr['id']}" if result == "pass" else "실패 항목을 고친 뒤 다시 verify"},
+          "screens": cr["scope"].get("screens"), "next": f"change submit --id {cr['id']}" if result == "pass" else "실패 항목을 고친 뒤 다시 verify",
+          **({"artifact_cleanup": cleanup} if cleanup else {})},
          0 if result == "pass" else 2)
 
 
@@ -2155,7 +2176,9 @@ def _approve_cmd(project: Path, st: dict, a) -> None:
         if not chk["ok"]:
             raise RuntimeError(f"패치 적용 후 체인 검사 실패: {chk['errors']}")
         save_state(project, st)
+    cleanup = _artifact_cleanup(project, st, [cr["id"]])
     emit({"ok": True, "id": cr["id"], "status": "approved", "amendment": amd["id"], "digest": amd["digest"],
+          **({"artifact_cleanup": cleanup} if cleanup else {}),
           "preserved": "기존 단계 승인 기록(approved·revision·해시)은 그대로입니다. 유효 승인 기준 = 승인 기록 + 패치 체인.",
           "effective_head": ch["head"], "screens": snap["screens"],
           "next": "/product-build check: 영향 화면을 가진 배치만 재검증(stale) 대상이 됩니다. 결과를 검토한 뒤 사용자가 커밋합니다."})
@@ -2186,7 +2209,8 @@ def _cancel_cmd(project: Path, st: dict, a) -> None:
     cr["history"].append({"at": now(), "event": "cancelled", "reason": a.reason.strip(), "rights_restored": sorted(set(restored))})
     add_history(st, "design", "change_cancelled", None, f"{cr['id']}: {a.reason.strip()[:120]}")
     save_state(project, st)
-    emit({"ok": True, "id": cr["id"], "status": "cancelled"})
+    cleanup = _artifact_cleanup(project, st, [cr["id"]])
+    emit({"ok": True, "id": cr["id"], "status": "cancelled", **({"artifact_cleanup": cleanup} if cleanup else {})})
 
 
 def _rebase_cmd(project: Path, st: dict, a) -> None:

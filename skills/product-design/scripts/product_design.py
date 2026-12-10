@@ -129,10 +129,67 @@ def cmd_check(a) -> None:
             out["pending_errors"] = pr["errors"]
         if pr["pending"]:
             out["next"] = f"답변 대기 중인 라운드 {pr['pending']['round']}의 질문을 기록된 그대로 다시 보여 주고 답을 기다립니다(새로 만들지 않음)."
+    adhoc = adhoc_artifact_dirs(project)
+    if adhoc:  # 경고만(차단 아님): 엔진 밖 캡처 폴더는 TEMP 경로(temp-dir)로 옮겨 씁니다
+        out["artifact_warnings"] = {"code": "adhoc_artifact_dirs", "dirs": adhoc,
+                                    "message": "엔진이 관리하지 않는 캡처·검토 이미지 폴더가 있습니다. 일회성 캡처는 temp-dir(저장소 밖)에 쓰고, "
+                                               "사용이 끝나면 temp-clean --release로 지웁니다. 승인 근거로 남길 파일만 엔진 명령으로 등록합니다. "
+                                               "이 경고는 승인·검증 상태에 영향을 주지 않습니다."}
     if not cv["consistent"]:
         out.update(error="state_mismatch", message="상태 파일과 실제 파일이 다릅니다. 자동으로 고치거나 다시 승인하지 않습니다.")
         emit(out, 2)
     emit(out)
+
+
+ADHOC_DIR_NAMES = ("experiments", "screenshots", "screenshot", "captures", "capture", "review", "reviews", "tmp", "temp", "debug", "shots")
+_IMG_EXTS = (".png", ".jpg", ".jpeg", ".webp", ".gif")
+_ROUND_DIR_RE = re.compile(r"^[A-Z]{1,3}\d{1,4}$")
+
+
+def adhoc_artifact_dirs(project: Path, limit: int = 20000) -> list[dict]:
+    """엔진 밖에서 만든 캡처 폴더(읽기 전용 감지, 경고 전용): 저장소 최상위의 흔한 임시 폴더 이름과
+    design-explore/ 아래 라운드·references가 아닌 폴더 중 이미지가 있는 곳. 아무것도 바꾸지 않습니다."""
+    cands = [project / n for n in ADHOC_DIR_NAMES if (project / n).is_dir()]
+    ex = project / EX.EXPLORE_DIR
+    if ex.is_dir():
+        cands += [d for d in sorted(ex.iterdir()) if d.is_dir() and not d.is_symlink() and d.name != "references"
+                  and not _ROUND_DIR_RE.match(d.name) and not d.name.startswith(".")]
+    out = []
+    for d in cands:
+        n, size, seen = 0, 0, 0
+        for dp, dn, fn in os.walk(d, followlinks=False):
+            dn[:] = [x for x in dn if x not in ("node_modules", ".git")]
+            for f in fn:
+                seen += 1
+                if f.lower().endswith(_IMG_EXTS):
+                    n += 1
+                    try:
+                        size += os.lstat(os.path.join(dp, f)).st_size
+                    except OSError:
+                        pass
+            if seen > limit:
+                break
+        if n:
+            out.append({"path": str(d.relative_to(project)), "images": n, "bytes": size})
+    return out
+
+
+def cmd_artifact_clean(a) -> None:
+    """대체된 CR 화면 검증 실행 정리(기본: 계획만, --apply로 삭제). change verify·approve·cancel 뒤에는 자동으로 같은 정리가 실행됩니다
+    ([retention] auto=false면 자동 정리를 끕니다 — 이 명령은 그래도 동작). 승인·제출·현재 검증 실행과 진행 중 실행은 지우지 않습니다.
+    상태 파일은 쓰지 않습니다."""
+    import pd_screens as SCR
+    project = Path(a.project).resolve()
+    st = load_state(project)
+    if st is None:
+        block("not_started", f"{STATE_REL}이 없습니다.")
+    r = SCR.prune_change_runs(project, st, [a.id] if a.id else None, apply=bool(a.apply), auto=False)
+    r["kept"] = {k: v for k, v in r.get("kept", {}).items() if v}
+    r["adhoc_artifact_dirs"] = adhoc_artifact_dirs(project)
+    r["settings"] = {k: v for k, v in TP.retention_settings(project).items() if k != "errors"}
+    if not a.apply:
+        r["next"] = "목록을 확인한 뒤 artifact-clean --apply로 정리합니다(엔진 밖 폴더는 지우지 않음 — 사용자가 확인 후 정리)"
+    emit(r, 0 if not r.get("failed") else 2)
 
 
 def cmd_start(a) -> None:
@@ -858,6 +915,15 @@ def cmd_temp_dir(a) -> None:
         block(e.code, e.message)
 
 
+def cmd_temp_clean(a) -> None:
+    """TEMP 실행 폴더 정리: --release <폴더>(사용 완료 즉시 삭제) 또는 보관 기한이 지난 고아 폴더(기본 목록만, --apply로 삭제).
+    보관 표시·사용 중·상태 파일이 참조하는 폴더는 지우지 않습니다. 상태·승인 파일은 쓰지 않습니다(docs/policies/artifact-retention.md)."""
+    try:
+        emit(TP.clean_cli(Path(a.project), a.apply, a.days, a.release))
+    except TP.TempPathError as e:
+        block(e.code, e.message)
+
+
 class JsonArgParser(argparse.ArgumentParser):
     def error(self, message: str) -> None:  # 인자 오류도 JSON으로
         block("invalid_arguments", message)
@@ -949,6 +1015,9 @@ def main() -> None:
     s = add("temp-dir", cmd_temp_dir)
     s.add_argument("--purpose"); s.add_argument("--keep", action="store_true"); s.add_argument("--note", default="")
     s.add_argument("--location", choices=("auto", "outside", "repo"), default="auto"); s.add_argument("--mark-keep")
+    s = add("artifact-clean", cmd_artifact_clean); s.add_argument("--apply", action="store_true"); s.add_argument("--id")
+    s = add("temp-clean", cmd_temp_clean)
+    s.add_argument("--apply", action="store_true"); s.add_argument("--days", type=int); s.add_argument("--release")
     a = ap.parse_args()
     try:
         a.fn(a)
