@@ -50,6 +50,7 @@ from pb_verify import (  # noqa: E402
     tracked_files, tree_hash, update_history, pin_evidence,
 )
 import pb_verify as PV  # noqa: E402
+import pb_scope as SC  # noqa: E402
 
 SKILL_DIR = Path(__file__).resolve().parent.parent
 
@@ -509,6 +510,15 @@ def cmd_status(a) -> None:
         prof_ro, _ = load_profile(project)
         pbs = _plan_batches(project)
         out["needs_reverify"] = {k: w for k, b in st["batches"].items() if (w := freshness(project, prof_ro, k, b, pbs.get(k)))}
+        sw = {}
+        for k, b in st["batches"].items():
+            try:
+                if (ws := SC.warnings(project, prof_ro, pbs.get(k), b.get("verification") or {})):
+                    sw[k] = ws
+            except Exception:  # noqa: BLE001 — 경고는 판정이 아님(실패해도 조회를 막지 않음)
+                pass
+        if sw:
+            out["scope_warnings"] = sw
         led = L.load(project)
         out["ledger"] = {"open": {t: sum(1 for i in led["items"] if i["type"] == t and i["status"] == "open") for t in L.TYPES},
                          "blocking_open": {i["id"]: L.affected_batches(i, pbs) for i in led["items"] if i["blocking"] and i["status"] == "open"},
@@ -1196,7 +1206,7 @@ def cmd_resume(a) -> None:
         # 승인 근거가 없는 보호 경로 변경(승인 없는 문서 수정·탐색 메모 등)은 커밋 여부·범위와 관계없이 기존처럼 차단합니다.
         v_last = b.get("verification") or {}
         scope_same = bool(v_last.get("scope_tree")) and v_last.get("run_id") == fail.get("run_id") and \
-            tree_hash(project, batch_scope_files(project, prof, pb_, b, v_last.get("case_files", []))) == v_last["scope_tree"]
+            SC.scope_key(project, prof, pb_, b) == v_last["scope_tree"]
         official = officially_approved_paths(project, unauthorized) if scope_same else set()
         if any(p not in official for p in unauthorized):
             block("protected_path_changed", "마지막 체크포인트 이후 보호 경로가 승인된 변경 패키지 범위 밖에서 바뀌었습니다. 되돌린 뒤 재개하세요.",
@@ -1602,11 +1612,19 @@ def freshness(project: Path, prof: dict, bid: str, b: dict, plan_batch: dict | N
     if amd:
         return amd
     case_files = v.get("case_files", [])
-    scope = batch_scope_files(project, prof, plan_batch, b, case_files)
-    if tree_hash(project, scope) != v.get("scope_tree"):
-        return "검증 이후 배치 범위의 코드·테스트가 바뀌었습니다"
-    if "deps" in v and deps_affecting(deps_tree(project, prof), scope) != v["deps"]:
-        return "검증 이후 이 배치에 영향을 주는 의존성 파일(lockfile 등)이 바뀌었습니다"
+    sb = SC.basis(v)
+    if sb is None:  # 범위가 고정되지 않은 기존 검증: 기존 계산 그대로
+        scope = batch_scope_files(project, prof, plan_batch, b, case_files)
+        if tree_hash(project, scope) != v.get("scope_tree"):
+            return "검증 이후 배치 범위의 코드·테스트가 바뀌었습니다"
+        if "deps" in v and deps_affecting(deps_tree(project, prof), scope) != v["deps"]:
+            return "검증 이후 이 배치에 영향을 주는 의존성 파일(lockfile 등)이 바뀌었습니다"
+    else:  # 고정 범위(pb-scope/v2): 제품 범위의 내용·삭제·새 파일·이동·숨김 + 그 범위의 의존성
+        why = SC.scope_problem(project, prof, plan_batch, v)
+        if why:
+            return why
+        if SC.deps_now(project, prof, plan_batch, sb) != sb.get("deps", {}):
+            return "검증 이후 이 배치에 영향을 주는 의존성 파일(lockfile 등)이 바뀌었습니다"
     ui = v.get("ui") or {}
     if ui.get("active") and ui.get("basis"):  # M3.3: UI Plan·승인 디자인 입력·토큰 기준(예외 포함)이 바뀌면 무효
         try:
@@ -1642,6 +1660,88 @@ def upstream_problems(project: Path, st: dict, prof: dict, bid: str, pbs: dict |
             if w:
                 out[d] = w
     return out
+
+
+def judgment_snapshot(project: Path, st: dict, prof: dict | None = None, pbs: dict | None = None) -> dict:
+    """이관·정리 전후 비교용 판정 스냅샷(읽기 전용, 상태 파일을 쓰지 않음). 저장된 해시가 아니라 **계산한 판정**을 모읍니다:
+    배치별 상태·검증 기록·지금 freshness 사유(needs_reverify)·선행 배치 문제·승인 유효성·EM 상태·UI 증거 연결·현재 범위 키,
+    사례별 E3 판정·고정 증거, 증거 보존 집합, 계획 승인·잠금·차단 원장. st는 모의 상태(dry-run 예측)일 수 있습니다."""
+    if prof is None:
+        prof, _ = load_profile(project)
+    pbs = pbs if pbs is not None else _plan_batches(project)
+    fresh = {bid: freshness(project, prof, bid, b, pbs.get(bid)) for bid, b in st["batches"].items()}
+    need = DEP_LEVELS[prof["execution"]["dependency_min"]]
+    batches = {}
+    for bid, b in st["batches"].items():
+        v = b.get("verification") or {}
+        up = {}
+        for d in ancestors(st, bid):
+            x = st["batches"][d]
+            if x["status"] not in need:
+                up[d] = f"상태 {x['status']}"
+            elif prof["execution"]["dependency_min"] != "implemented" and fresh.get(d):
+                up[d] = fresh[d]
+        ui = v.get("ui") or {}
+        batches[bid] = {
+            "status": b.get("status"), "approval": b.get("approval"),
+            "verification": {k: v.get(k) for k in ("run_id", "digest", "counts", "valid", "scope_tree", "code_tree", "package")},
+            "needs_reverify": fresh[bid], "upstream": up,
+            "approvals": [[x.get("valid"), x.get("run_id"), x.get("scope_tree")] for x in b.get("approvals") or []],
+            "manual_evidence": [[m.get("id") or i, m.get("status_now"), m.get("status_reason")] for i, m in enumerate(_em_now(project, prof, bid, b))],
+            "ui": {k: ui.get(k) for k in ("active", "evidence_digest", "evidence_digest_scoped", "brief_digest")},
+            "scope": SC.scope_judgment(project, prof, pbs.get(bid), b) if v.get("scope_tree") else None}
+    e3, pinned = {}, {}
+    for cid, h in (st.get("case_history") or {}).items():
+        recs = PV.case_records(h) if isinstance(h, dict) else []
+        cur = next((r for r in reversed(recs) if r.get("status") == "passed"), None)
+        if cur:
+            kind, why, red = PV.classify_e3_record([r for r in recs if r is not cur], dict(cur, file=h.get("file")), cur.get("batch"), project)
+            e3[cid] = [kind, (red or {}).get("run")]
+        if isinstance(h, dict) and h.get("pinned"):
+            pinned[cid] = SC.digest(h["pinned"])
+    keep_runs, keep_blobs = _evidence_refs(project, st)
+    p = st.get("plan") or {}
+    led = L.load(project)
+    return {"batches": batches, "e3": e3, "pinned": pinned, "case_history": SC.digest(st.get("case_history") or {}),
+            "keep_runs": sorted(keep_runs), "keep_blobs": sorted(keep_blobs),
+            "plan": {"status": p.get("status"), "revision": p.get("revision"), "approved_revision": (p.get("approved") or {}).get("revision"),
+                     "validity": p.get("validity"), "digest": SC.digest(p)},
+            "lock": bool(read_lock(project)),
+            "ledger_blocking_open": sorted(i["id"] for i in led["items"] if i.get("blocking") and i.get("status") == "open")}
+
+
+def scope_refs(project: Path, st: dict, prof: dict | None = None, prefix: str = ".ai-workflow/") -> dict:
+    """검증이 유효한 배치(verified·approved)의 freshness가 지금 읽는 경로 중 prefix 아래 것(읽기 전용). 다른 엔진의 정리·이관이
+    이 경로를 바꾸면 그 배치 검증이 무효가 되므로 건드리지 않아야 합니다. 범위가 고정되지 않은 배치는 기존 범위 전체(생성 산출물·
+    다른 엔진 기록 포함), 고정된 배치는 제품 범위만 돌려줍니다. → {배치: {"paths": [...], "fixed": bool}}"""
+    if prof is None:
+        prof, _ = load_profile(project)
+    pbs = _plan_batches(project)
+    out = {}
+    for bid, b in (st.get("batches") or {}).items():
+        v = b.get("verification") or {}
+        if b.get("status") not in DONE_STATES or not v.get("scope_tree"):
+            continue
+        sb = SC.basis(v)
+        files = SC.product_now(project, prof, pbs.get(bid), sb) if sb else batch_scope_files(project, prof, pbs.get(bid) or {}, b, v.get("case_files", []))
+        hit = sorted(f for f in files if f.startswith(prefix))
+        if hit:
+            out[bid] = {"paths": hit, "fixed": bool(sb)}
+    return out
+
+
+def cmd_scope_refs(a) -> None:
+    """다른 엔진 정리·이관용 조회(읽기 전용): 검증이 유효한 배치가 읽는 .ai-workflow/ 아래 경로."""
+    project = Path(a.project).resolve()
+    st = load_state(project)
+    emit({"ok": True, "refs": {} if st is None else scope_refs(project, st)})
+
+
+def cmd_judgment_snapshot(a) -> None:
+    """판정 스냅샷(읽기 전용 — 상태 파일·증거를 쓰거나 지우지 않음). 이관·정리 명령이 엔진 간 전후 비교에 씁니다."""
+    project = Path(a.project).resolve()
+    st = load_state(project)
+    emit({"ok": True, "snapshot": {"absent": True} if st is None else judgment_snapshot(project, st)})
 
 
 def _plan_batches(project: Path) -> dict:
@@ -1969,10 +2069,11 @@ def cmd_verify(a) -> None:
         pbm = plan_batch
         case_files = sorted({c.get("file") for s in run["steps"] for c in s.get("cases", []) if c.get("file") and set(c["acs"]) & set(acs)
                              and (project / c["file"]).is_file()})
-        scope = batch_scope_files(project, prof, pbm, b, case_files)
-        prev_status, prev_scope = b["status"], (b.get("verification") or {}).get("scope_tree")
+        # 검증 범위 고정(pb-scope/v2): 제품 범위만 해시(생성 산출물·다른 엔진 기록·ignore 규칙 파일은 각 책임 영역이 판정)
+        sbasis, sc_tree, sc_deps = SC.make_basis(project, prof, pbm, b, case_files, "native", run["deps_tree"])
+        prev_status, prev_scope = b["status"], SC.identity(b.get("verification") or {})
         b["verification"] = summary | {"evaluation": ev, "reasons": reasons, "code_tree": run["tree_after"], "case_files": case_files,
-                                       "scope_tree": tree_hash(project, scope), "deps": deps_affecting(run["deps_tree"], scope),
+                                       "scope_tree": sc_tree, "scope_basis": sbasis, "deps": sc_deps,
                                        "targets": tgt, "design_amendments": len(design_chain_raw(project)),
                                        **({"package": pkg["id"]} if pkg else {})}
         if ui:
@@ -1988,7 +2089,7 @@ def cmd_verify(a) -> None:
             pinned = pin_evidence(hist, ev, run, now())
             if pinned:
                 b["verification"]["pinned_evidence"] = pinned
-        if ok and prev_status == "approved" and prev_scope == b["verification"]["scope_tree"] and same_ui:
+        if ok and prev_status == "approved" and prev_scope == SC.identity(b["verification"]) and same_ui:
             b["status"] = "approved"  # 같은 코드·같은 UI 증거로 다시 검증: 최종 승인 유지
         elif ok:
             if prev_status == "approved":
@@ -2112,11 +2213,24 @@ def prune_evidence(project: Path, st: dict, apply: bool, batches: list[str] | No
                     if m and m.group(1) in run_dirs and run_dirs[m.group(1)] not in keep_dirs:
                         keep_dirs.add(run_dirs[m.group(1)])
                         changed = True
+    try:  # 검증이 유효한 배치의 범위가 읽는 경로가 있는 실행은 보존(지우면 그 배치 검증이 무효). 확인 실패 = 아무것도 지우지 않음
+        srefs = {f for x in scope_refs(project, st, prefix=PV.EVIDENCE_REL + "/").values() for f in x["paths"]}
+    except Exception as e:  # noqa: BLE001 — fail-closed
+        return {"ok": False, "applied": False, "error": "scope_refs_unavailable", "message": f"Build 검증 범위를 확인할 수 없어 정리하지 않습니다: {type(e).__name__}",
+                "remove": {"runs": [], "runs_count": 0, "blobs": 0, "shared_sets": 0}, "bytes": {"remove": 0, "keep_runs": 0}, "kept_runs": len(keep_dirs),
+                "kept_reasons": {}, "keep_failed": sett["keep_failed"], "failed": []}
+    for d in run_dirs.values():
+        rel = str(d.relative_to(project)) + "/"
+        if d not in keep_dirs and any(r.startswith(rel) for r in srefs):
+            keep_dirs.add(d)
+            reasons[d.name] = "build_scope"
     scoped = batches is not None
     drop = sorted(d for d in run_dirs.values() if d not in keep_dirs and (not scoped or d.parent.parent.name in batches))
     full_ok = not scoped and not any(r["state"] == "running" for r in live)
-    blob_drop = sorted(p for p in (project / PV.BLOBS_REL).glob("*") if str(p.relative_to(project)) not in keep_blobs) if full_ok else []
-    shared_drop = sorted(p for p in (project / PV.SHARE_REL).glob("*") if p.is_dir()) if full_ok else []
+    blob_drop = sorted(p for p in (project / PV.BLOBS_REL).glob("*") if str(p.relative_to(project)) not in keep_blobs
+                       and not any(r == str(p.relative_to(project)) or r.startswith(str(p.relative_to(project)) + "/") for r in srefs)) if full_ok else []
+    shared_drop = sorted(p for p in (project / PV.SHARE_REL).glob("*") if p.is_dir()
+                         and not any(r.startswith(str(p.relative_to(project)) + "/") for r in srefs)) if full_ok else []
     total = sum(TP.tree_size(x) for x in drop + blob_drop + shared_drop)
     kept = sum(TP.tree_size(x) for x in keep_dirs if not scoped or x.parent.parent.name in batches)
     out = {"ok": True, "applied": bool(apply), "scope": batches or "all",
@@ -2155,6 +2269,8 @@ def cmd_evidence_prune(a) -> None:
     project = project_of(a)
     st = require_state(project)
     out = prune_evidence(project, st, bool(a.apply), [a.batch] if getattr(a, "batch", None) else None)
+    if not out.get("ok", True):
+        emit(out, 2)
     if a.apply:
         add_history(st, "build", "evidence_pruned", None, f"대체된 실행 {out['remove']['runs_count']}개·사본 {out['remove']['blobs']}개 정리"
                                                            f"({out.get('bytes_removed', 0)} bytes), 보존 {out['kept_runs']}개")
@@ -2726,7 +2842,7 @@ def _ui_inputs(project: Path, bid: str):
 
 
 def _em_scope(project: Path, prof: dict, bid: str, b: dict) -> str:
-    return tree_hash(project, batch_scope_files(project, prof, _plan_batches(project).get(bid) or {}, b, []))
+    return SC.em_scope(project, prof, _plan_batches(project).get(bid), b)
 
 
 def _em_now(project: Path, prof: dict, bid: str, b: dict) -> list[dict]:
@@ -3227,6 +3343,8 @@ def main() -> None:
     s.add_argument("--reason", default=""); s.add_argument("--batches", default=""); s.add_argument("--all-ui", action="store_true")
     s.add_argument("--note", default=""); s.add_argument("--confirm", action="store_true"); s.add_argument("--id")
     s = add("status", cmd_status); s.add_argument("--all", action="store_true")
+    add("judgment-snapshot", cmd_judgment_snapshot)
+    add("scope-refs", cmd_scope_refs)
     s = add("adopt", cmd_adopt); s.add_argument("--save", action="store_true"); s.add_argument("--full", action="store_true")
     s = add("execute-gate", cmd_execute_gate); s.add_argument("--batch", required=True)
     s = add("batch-start", cmd_batch_start); s.add_argument("--batch", required=True); s.add_argument("--owner", default="")
@@ -3291,7 +3409,7 @@ def main() -> None:
     s.add_argument("--location", choices=("auto", "outside", "repo"), default="auto"); s.add_argument("--mark-keep")
     s = add("state-compact", cmd_state_compact)
     s.add_argument("--apply", action="store_true"); s.add_argument("--note", default=""); s.add_argument("--restore")
-    s.add_argument("--release-archive"); s.add_argument("--accept-unstaged", action="store_true")
+    s.add_argument("--release-archive"); s.add_argument("--accept-unstaged", action="store_true"); s.add_argument("--accept-local-history", action="store_true")
     s = add("temp-clean", cmd_temp_clean)
     s.add_argument("--apply", action="store_true"); s.add_argument("--days", type=int); s.add_argument("--release")
     a = ap.parse_args()

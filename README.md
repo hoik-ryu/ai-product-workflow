@@ -45,8 +45,8 @@ skills/product-change/
   reference/               change-package(상태·계약 형식·영향 분석·승인 결합·finalize·복구·전환·한계)
   scripts/product_change.py · pc_graph.py  결정적 보조 스크립트(CLI) · ID 그래프·직접/간접 영향 분석
 docs/architecture.md       설계
-docs/policies/artifact-retention.md  산출물 분류(PRODUCT·APPROVAL·TEMP)·TEMP 경로(temp-dir)·정리 정책
-docs/policies/gitignore.recommended  제품 저장소 .gitignore에 덧붙이는 권장 블록(덮어쓰기 없음)
+docs/policies/artifact-retention.md  산출물 분류(PRODUCT·APPROVAL·TEMP)·TEMP 경로(temp-dir)·정리 정책·엔진 책임 분리(v4 §8: 검증 범위 고정·판정 비교·fail-closed)
+docs/policies/gitignore.recommended  제품 저장소 .gitignore 엔진 관리 블록(v2). product_design.py gitignore-check로 차이 확인(기본 dry-run)
 docs/roadmap/m1-change-request-adoption.md  기존 프로젝트에 변경 요청 M1 적용·활성화·측정 어댑터 재확인·복원 절차
 docs/roadmap/change-package-adoption.md  기존 프로젝트에 변경 패키지(/product-change) 적용·SMAPSH 사본 리허설 결과·복원 절차
 docs/roadmap/followup-e3-evidence-retention.md  후속 과제(미구현): 승인 근거 E3 증거를 실행 이력 보관 한도(12건)와 분리 보존

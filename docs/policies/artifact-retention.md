@@ -1,10 +1,12 @@
-# 산출물 분류·보관 정책 (v3)
+# 산출물 분류·보관 정책 (v4)
 
 > 적용 범위: AI Product Workflow를 쓰는 모든 제품 저장소. 이 정책은 **앞으로 생기는 산출물**에 적용합니다.
 > 기존 프로젝트의 파일·승인 기록·`state.yaml`·`design.json`·`build.json`·`change.json`은 자동으로 옮기거나 다시 쓰지 않습니다.
 > 기존 기록을 새 형식으로 줄이는 일은 사용자가 승인한 공식 이관 명령(§7)으로만 합니다.
 > v2(2026-12): 생명주기 4유형(§1.1)과 자동 정리(§5)를 구현했습니다. 이미 Git에 추적·staged된 파일은 자동 정리가 지우지 않습니다.
 > v3(2026-12-10): 엔진 기록 경량화. 원시 측정 리포트 생명주기(§5.5), 증거 무결성 확인(§5.6), 상태 파일 정규화와 공식 이관·보관소(Archive, §7)를 추가했습니다.
+> v4(2026-12-11): 엔진 책임 분리(§8). Build 검증 범위 분류·고정(pb-scope/v2), 세 엔진 판정 스냅샷과 공통 보호 적용(자동 복구·중단 표시),
+> 보관소 manifest v2와 복구 등급(§7.3), 정리 fail-closed(Build 범위 보호), 조회 명령 읽기 전용, 권장 ignore v2와 `gitignore-check`(§4)를 추가했습니다.
 > 원본 보관 기간을 일괄로 정하지 않습니다(예: 30일 뒤 삭제 없음). 보관소는 Git에서 같은 SHA-256 원본을 복구할 수 있을 때만 지울 수 있습니다.
 
 **핵심 원칙**: 사용자 확인이 필요 없고 후속 작업·최종 검증에 필요하지 않은 산출물은 **생성 목적을 달성한 직후 삭제**합니다.
@@ -205,7 +207,7 @@ CR 화면 검증(`change verify`)은 측정 어댑터가 쓴 원시 리포트(`d
 ### 7.2 공식 이관 명령
 
 ```
-product_design.py artifact-compact   [--apply --note "<사용자 승인 문장>"] [--restore <보관소>] [--release-archive <보관소>] [--accept-unstaged]
+product_design.py artifact-compact   [--apply --note "<사용자 승인 문장>"] [--restore <보관소>] [--release-archive <보관소> [--accept-local-history --note "<위험 확인 문장>"]] [--accept-unstaged]
 product_build.py  state-compact      (같은 인자)
 product_change.py state-compact      (같은 인자) | --all(세 엔진 계획을 모아 보기, 적용 불가)
 ```
@@ -213,16 +215,69 @@ product_change.py state-compact      (같은 인자) | --all(세 엔진 계획�
 - **기본 dry-run**: 대상(파일·CR·배치·영향 기록)·원본 해시·예상 절감·사전 조건·보관소 목록만 보여 줍니다. 파일을 바꾸지 않습니다.
 - **적용**: 사용자 승인 문장(`--note`)이 필요합니다. 엔진별로 각각 승인합니다.
 - **사전 조건(거부)**: Build 잠금·진행 중(일시 정지·재개 포함) 배치·진행 중 변경 패키지·다른 프로세스의 상태 파일 쓰기·사용 중인 TEMP 실행(다른 세션)이 있으면 적용하지 않습니다. 진행 중 CR은 이관 대상에서 빠집니다. 작업 트리 상태 파일이 스테이징본과 다르면 `--accept-unstaged` 확인 없이는 적용하지 않습니다.
-- **순서**: 보관소에 원본 저장(MANIFEST에 원본 SHA-256) → 변환 → 상태 저장 → 다시 읽어 판정·무결성 비교 → 다르거나 실패하면 보관소에서 자동 원상 복구 → 성공하면 `AFTER.json`(이관 뒤 해시).
+- **판정 예측(dry-run, v4)**: `predicted_judgment_changes` — 이관이 쓸 파일이 Build 검증 범위(`product_build.py scope-refs`)의 입력이면, 또는 모의 변환 결과의 판정 스냅샷이 다르면 표시하고 적용을 거부합니다. 범위를 확인할 수 없으면 거부합니다(fail-closed).
+- **순서(v4 공통 보호 적용 `guarded_apply`)**: 세 엔진 판정 스냅샷(`judgment-snapshot`, 읽기 전용) → 보관소에 원본 저장(manifest v2) + 적용 중 표시(`APPLYING.json`) → 변환·상태 저장 → 엔진별 판정·무결성 확인 → 세 엔진 판정 스냅샷 다시 비교(양방향, 기대된 표기 변화 `ok→compacted_ok`는 같은 의미로 비교) → 하나라도 다르거나 예외면 자동 원상 복구 후 복구된 판정이 이관 전과 같은지 다시 확인(`ROLLED_BACK.json`) → 성공하면 `AFTER.json`. 판정 스냅샷을 만들 수 없으면 아무것도 쓰지 않습니다. 해시를 다시 계산해 유효로 만들지 않습니다.
 - **승인 해시**: 기존 승인 기록·체인의 해시(예: `report_sha256`, `verification_digest`)는 바꾸지 않습니다. 새 해시와 이관 이력은 따로 기록합니다
   (`evidence_compaction`·`state_compaction`(design), `migrations`(build·change)).
 - **판정 동일성**: 이관 전후 판정 필드·E3 판정·영향 digest·사례 이력을 비교합니다. 이관 대상은 승인·종료된 기록만입니다(진행 중 CR은 건드리지 않음).
-- **중단·반복**: 상태 기록 뒤 중단되면 다음 실행이 같은 요약본으로 마무리합니다(`pending_write`). 다시 실행해도 이관할 항목이 없으면 아무것도 바꾸지 않습니다.
+- **중단·반복(v4)**: 적용 중 표시가 남은 보관소(중단된 이관)가 있으면 세 엔진의 다음 이관을 모두 막습니다. 자동으로 마무리하지 않고 `--restore <보관소> --note`로 이관 직전 원본으로 되돌린 뒤 다시 실행합니다(v3의 `pending_write` 자동 마무리보다 엄격). 다시 실행해도 이관할 항목이 없으면 아무것도 바꾸지 않습니다.
 - **복구**: `--restore <보관소> --note "<문장>"`이 이관 직전 원본으로 되돌리고 복구 사실을 기록합니다. 이관 뒤 파일이 바뀌었으면 되돌리지 않습니다(이후 변경 보호). 이미 복구한 보관소는 다시 쓰지 않습니다.
 
-### 7.3 보관소(Archive) 정리 규칙
+### 7.3 보관소(Archive) 정리 규칙(v4: manifest v2·복구 등급)
 
-- 기간으로 지우지 않습니다. `--release-archive`는 보관소의 **모든** 원본이 Git `HEAD`에서 같은 SHA-256으로 복구될 때만 지웁니다(`archive_not_recoverable`이면 그대로 둠).
-- 목록(`archives`)은 "해시 목록만 있음"과 "원본을 실제로 확인할 수 있음"을 구분합니다(`ok`, `all_git_recoverable`, `archive_only` = Git으로 복구할 수 없어 보관소에만 있는 원본).
-- 복구할 수 없는 승인 원본은 사용자가 따로 결정하기 전까지 지우지 않습니다.
+- 기간으로 지우지 않습니다. 적용 중(중단) 표시가 있는 보관소는 지우지 않습니다(`archive_in_use`).
+- manifest v2: 원본 커밋(`git.origin_commit`)·브랜치·분리된 HEAD 여부·upstream·얕은 복제 여부와 파일별 `git_blob`을 기록합니다. v1 manifest도 그대로 읽습니다.
+- 해제 전 원본마다 Git에서 실제로 꺼내 SHA-256을 비교하고 복구 등급을 매깁니다(원본 커밋 → HEAD 최근 50개 커밋 순으로 찾음).
 
+| 등급 | 뜻 | 해제 |
+|---|---|---|
+| `durable` | 원격 추적 참조(refs/remotes)에서 도달 | 기본 허용 |
+| `local_only` | 로컬 브랜치·태그에서만 도달(브랜치 삭제·reset·gc 뒤 복구 불가) | `--accept-local-history --note "<위험 확인 문장>"`이 있을 때만 |
+| `detached_only` · `unreachable` · `lfs` · `not_in_git` · `unknown` | 분리된 HEAD에서만·어디서도 도달 안 함·LFS 포인터·커밋된 적 없음·확인 실패 | 해제 불가 |
+
+- 검사 뒤 등급이 바뀌면 지우지 않고 중단합니다. 해제 기록(CLEANUP.jsonl)에 등급·원본 커밋을 남깁니다.
+- 목록(`archives`)은 등급·manifest 버전·중단·복구 여부를 함께 보여 줍니다. 복구할 수 없는 승인 원본은 사용자가 따로 결정하기 전까지 지우지 않습니다.
+
+## 8. 엔진 책임 분리(v4)
+
+| 책임 | 판단하는 것 | 판단하지 않는 것 | 구현 |
+|---|---|---|---|
+| **freshness**(Build) | 배치 제품 범위의 내용·삭제·새 파일·이동, Git에서 숨겨진 제품 파일, 범위의 의존성, 계획·UI 입력 | 생성 산출물·다른 엔진 기록·ignore 규칙 내용 자체 | `pb_scope.py`, `product_build.freshness` |
+| **evidence integrity**(Design·체인) | 승인·제출 근거 파일(`report.json`·`measure-spec.json`)의 해시·역할, ignore로 빠진 근거(`ignored_untracked` 경고) | 제품 코드 | `pd_screens.evidence_integrity`, 각 엔진 승인 체인 |
+| **artifact retention**(공통) | 생성 산출물·보관소의 생성·정리·복구 | 검증 유효성(정리 전에 Build 범위를 묻고 따름) | `pb_temp`/`pd_temp`, 정리·이관 명령 |
+
+### 8.1 범위 항목 분류(경로의 역할·소비 관계 기준, 프로젝트·배치별 예외 없음)
+
+| 분류 | 대상 | freshness |
+|---|---|---|
+| `generated` | 엔진 생성 산출물(`GENERATED_PATTERNS`: CR 실행 `shots/`, 저장소 안 TEMP) | 무관(생성·삭제·이동·복원) |
+| `product` | 계획 `paths.allow`·`shared`, AC 테스트, **그 밖의 분류되지 않은 모든 경로**(보수적 기본값 — 계약·UI Plan·테스트 설정·계획 밖 제출 제품 파일 포함) | 내용·존재·구성원 비교 |
+| `scope_rule` | `.gitignore`(계획에 명시되지 않은 경우) | 내용이 아니라 효과(제품 구성원 변화·제품 숨김)로 판단, 내용만 바뀌면 경고 |
+| `engine_record` | 다른 엔진이 소유하고 독립 무결성 검사로 보호되는 기록(명시 목록 `ENGINE_RECORDS`: CR 실행 `report.json`·`measure-spec.json`) | 무관(무결성은 evidence integrity) |
+
+계획이나 AC가 명시한 경로는 분류와 관계없이 product입니다. 엔진 기록이라는 이유만으로 계약·UI Plan·테스트 설정·필수 검증 입력·증거를 빼지 않습니다.
+
+### 8.2 범위 고정(`scope_basis`, `pb-scope/v2`)
+
+- 새 검증: 검증 시점 product 범위의 해시(`product_tree`)·계획 밖 제품 경로(`extras`)·AC 테스트·계획 패턴 digest·의존성·ignore 규칙 해시·분리한 항목 수를 기록하고, `scope_tree` = `product_tree`(native).
+- 기존 검증(`state-compact`): **기존 방식 freshness로 지금 유효함이 증명된 배치만** 고정합니다(migrated). 기존 `scope_tree` 값(승인·EM·UI 연결 키)은 바꾸지 않고, product 범위가 고정 시점과 같을 때만 그 값을 현재 범위 키로 돌려줍니다. 지금 무효인 배치는 고정하지 않습니다(이관으로 유효해지지 않음). 고정을 모의 적용해 판정이 달라지면 고정하지 않습니다.
+- 고정 뒤에도 계획 패턴 안 새 파일·이동·삭제·내용·의존성 추가·변경·숨김을 모두 감지합니다(현재 패턴 후보 ∪ 고정된 extras를 다시 계산).
+- 생성 경로 기록 정리(`submitted.files` 등)는 범위가 고정됐거나 검증 범위 기록이 없는 끝난 배치만 합니다(`held_unfixed`).
+- `product_build.py scope-refs`(읽기 전용): 검증이 유효한 배치가 지금 읽는 `.ai-workflow/` 아래 경로. 다른 엔진의 정리·이관은 이 경로를 건드리지 않습니다.
+
+### 8.3 정리 fail-closed
+
+- 공식 정리(`artifact-clean`·`evidence-prune`·`temp-clean`·자동 정리·패키지 보관본)는 경로·참조·무결성·진행 중 작업·Build 검증 범위·Git 추적을 먼저 확인합니다. 하나라도 확인할 수 없거나 예외가 나면 **아무것도 지우지 않습니다**. 삭제 직전 대상이 검사 때와 다르면 그 대상은 지우지 않습니다.
+- Build 검증 범위가 읽는 실행·보관본·저장소 안 TEMP 폴더는 보존합니다(`build_scope`).
+- `/product-design artifact-clean`은 `/product-change` 패키지 보관본(`pre/`) 정리도 함께 다룹니다(먼저 계획을 받아 실패하면 전체 중단).
+
+### 8.4 조회 명령은 읽기 전용
+
+`status`·`gate`·`judgment-snapshot`·`scope-refs`·모든 dry-run은 상태·증거·TEMP를 쓰거나 지우지 않습니다. `/product-change status`가 하던 보관본 정리는 `artifact-clean`으로 옮겼습니다(tests/scope_integrity_test.py A1).
+
+### 8.5 권장 ignore v2(`gitignore-check`)
+
+- v2는 CR 실행 폴더 전체(`.ai-workflow/changes/*/runs/`) 대신 캡처(`.ai-workflow/changes/*/runs/*/shots/`)만 제외합니다. 승인 근거 `report.json`·`measure-spec.json`은 추적합니다.
+- `product_design.py gitignore-check`(기본 dry-run): 엔진 관리 블록과 권장 블록의 차이, 새로 제외되는 미추적 파일(제품 파일 구분), 다시 보일 수 있는 파일, 승인 근거의 추적 상태를 보여 줍니다.
+- `--apply --note`: 시작·끝 표식 사이만 바꿉니다(블록 밖 사용자 규칙은 바이트 그대로). 미추적 제품 파일이 새로 제외되면 거부하고, 적용 전후 세 엔진 판정이 다르거나 승인 근거가 제외되면 원래 파일로 되돌립니다. dry-run의 제외 예측은 근사(블록 규칙만 매칭)이므로, 적용 때는 실제 Git 기준(적용 전후 `git ls-files -o --exclude-standard`)으로 새로 숨겨진 미추적 파일을 다시 확인해 생성 경로가 아닌 파일이 있으면 되돌립니다(사용자 `!` 예외·하위 `.gitignore` 포함). 기존 프로젝트에 자동 적용하지 않습니다.
+- ignore 규칙 내용이 바뀌었다는 이유만으로 검증을 무효로 하지 않습니다. 제품 파일이 범위에서 빠지거나 숨겨지면 무효입니다(§8.1).

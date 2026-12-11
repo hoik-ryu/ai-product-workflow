@@ -474,6 +474,7 @@ def prune_change_runs(project: Path, st: dict, cr_ids: list[str] | None = None, 
     """대체된 CR 화면 검증 실행 정리. 보존: 현재 검증·제출 기록·승인 패치(사용자 확인 근거 — 이미지 포함 원본)가 가리키는 실행,
     측정 중인 실행, 진행 중 CR에서 가장 최근 기록보다 새 실행(기록 전·진행 중; 보관 기한이 지나면 고아로 봄), 최근 실패 실행 keep_failed개.
     삭제는 Git 인덱스에 없는 파일만, `.ai-workflow/changes/<CR>/runs/` 안에서만 합니다. 열린 Build 배치가 있으면 이미지(shots/)만 지웁니다.
+    Build 검증 범위(scope-refs)가 읽는 실행은 보존하고, 그 확인이 실패하면 아무것도 지우지 않습니다(fail-closed).
     auto=True면 [retention] auto 설정을 따릅니다. 정리 실패는 결과에만 남기고 예외를 올리지 않습니다."""
     import time as _t
     import pd_temp as TP
@@ -532,8 +533,22 @@ def prune_change_runs(project: Path, st: dict, cr_ids: list[str] | None = None, 
         plan += [(d, "all", "old_failure") for d in failed[sett["keep_failed"]:]]
     if busy:
         plan = [(d, m if m == "raw" else "shots", why + ("" if m == "raw" else "(build_busy: 기록 파일 삭제 보류)")) for d, m, why in plan]
-    out["plan"] = [{"run": str(d.relative_to(project)), "mode": m, "why": w} for d, m, w in plan][:200]
     out["raw_removed"] = []
+    if plan:  # Build 검증 범위가 읽는 실행은 통째로 보존(지우면 그 배치 검증이 무효). 확인 실패 = 아무것도 지우지 않음(fail-closed)
+        try:
+            srefs = TP.build_scope_refs(project)
+        except TP.TempPathError as e:
+            out.update(ok=False, error="scope_refs_unavailable", message=e.message,
+                       plan=[{"run": str(d.relative_to(project)), "mode": m, "why": w} for d, m, w in plan][:200])
+            return out
+        keep = []
+        for d, m, w in plan:
+            rel = str(d.relative_to(project)) + "/"
+            if any(r.startswith(rel) for r in srefs):
+                out["kept"].setdefault(d.parent.parent.name, {})[d.name] = "build_scope"
+                keep.append(d)
+        plan = [x for x in plan if x[0] not in keep]
+    out["plan"] = [{"run": str(d.relative_to(project)), "mode": m, "why": w} for d, m, w in plan][:200]
     if not apply:
         return out
     out["applied"] = True
@@ -665,5 +680,17 @@ def evidence_integrity(project: Path, st: dict, cr_ids: list[str] | None = None)
             out["warnings"] += [m for m in msg if " raw:" in m]
         else:
             out["warnings"] += [m + (" (과거 승인 — 소급 차단 없음)" if ref["role"] == "approved" else "") for m in msg]
+    # 있는 증거가 ignore 규칙에 걸려 추적되지 않으면 커밋에서 빠져 다른 환경에서는 missing이 됩니다(경고 — 판정은 바꾸지 않음)
+    present = [str((project / CHANGES_REL / e["cr"] / "runs" / e["run_id"] / n).relative_to(project)) for e in out["entries"]
+               for n in (MS.REPORT_NAME, MS.SPEC_NAME) if (project / CHANGES_REL / e["cr"] / "runs" / e["run_id"] / n).is_file()]
+    if present:
+        try:
+            r = subprocess.run(["git", "ls-files", "-o", "-i", "--exclude-standard", "--", *present], cwd=project, capture_output=True, text=True, timeout=120)
+            ign = sorted(x for x in r.stdout.splitlines() if x) if r.returncode == 0 else []
+        except (OSError, subprocess.SubprocessError):
+            ign = []
+        if ign:
+            out["ignored_untracked"] = ign[:50]
+            out["warnings"] += [f"{x}: ignore 규칙에 걸려 Git에 추적되지 않습니다(커밋에서 빠짐 — git add -f 또는 규칙 예외 필요)" for x in ign[:20]]
     out["ok"] = not out["violations"]
     return out

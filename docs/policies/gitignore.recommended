@@ -1,5 +1,7 @@
-# >>> ai-product-workflow recommended v1 >>>
-# 프로젝트 .gitignore 끝에 이 블록을 그대로 덧붙입니다(기존 규칙은 고치지 않음). 시작·끝 표식이 이미 있으면 다시 넣지 않습니다.
+# >>> ai-product-workflow recommended v2 >>>
+# 이 블록은 엔진이 관리합니다: /product-design gitignore-check(기본 dry-run — 차이·영향만 보여 줌)로 확인하고, 사용자 승인 뒤
+# gitignore-check --apply --note "<승인 문장>"이 표식 사이만 바꿉니다(블록 밖 사용자 규칙은 그대로). 기존 프로젝트에 자동 적용하지 않습니다.
+# v2(엔진 범위 분리): CR 실행 폴더 전체(runs/) 대신 캡처(shots/)만 제외합니다. 승인 근거 report.json·measure-spec.json은 추적합니다.
 # 정책: docs/policies/artifact-retention.md (엔진 저장소)
 # - 이미 추적 중인 파일에는 영향이 없습니다(추적 해제하지 않음).
 # - 이미지·JSON 확장자 전체를 무시하지 않습니다. 제품 자산·승인 근거·승인된 Preview는 계속 추적합니다.
@@ -10,8 +12,8 @@
 
 # 엔진 TEMP 폴백 경로(저장소 밖에 쓸 수 없을 때. 폴더 자체 .gitignore와 중복이지만 폴더가 지워져도 유지)
 .ai-workflow/tmp/
-# /product-design change verify 화면 측정 산출물(요약·해시는 design.json에 기록)
-.ai-workflow/changes/*/runs/
+# /product-design change verify 화면 캡처·원시 리포트(요약 report.json·measure-spec.json은 추적 — 승인 해시 근거)
+.ai-workflow/changes/*/runs/*/shots/
 
 # E2E·브라우저 테스트 도구의 실행별 출력(실패 캡처·trace·HTML 리포트). 시각 회귀 기준 스냅샷(*-snapshots/)은 추적합니다.
 test-results/
@@ -25,4 +27,4 @@ npm-debug.log*
 yarn-debug.log*
 yarn-error.log*
 pnpm-debug.log*
-# <<< ai-product-workflow recommended v1 <<<
+# <<< ai-product-workflow recommended v2 <<<

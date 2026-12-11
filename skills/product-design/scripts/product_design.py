@@ -192,13 +192,54 @@ def cmd_artifact_clean(a) -> None:
     st = load_state(project)
     if st is None:
         block("not_started", f"{STATE_REL}이 없습니다.")
+    # /product-change 패키지 보관본(pre/)도 같은 공식 정리로 다룹니다. 먼저 계획(dry-run)을 받아 실패하면 아무것도 지우지 않습니다(fail-closed)
+    pc = None
+    if (project / ".ai-workflow/change.json").is_file():
+        pc_script = Path(__file__).resolve().parent.parent.parent / "product-change/scripts/product_change.py"
+        try:
+            pr = subprocess.run([sys.executable, "-I", str(pc_script), "artifact-clean", "--project", str(project)], capture_output=True, text=True, timeout=600)
+            pc = json.loads(pr.stdout)
+        except (OSError, subprocess.SubprocessError, ValueError) as e:
+            pc = {"ok": False, "error": "change_cleanup_unavailable", "message": type(e).__name__}
+        if not isinstance(pc, dict) or not pc.get("ok"):
+            block("cleanup_check_failed", "패키지 보관본 정리 계획을 확인할 수 없어 아무것도 지우지 않았습니다(fail-closed).", package_backups=pc)
     r = SCR.prune_change_runs(project, st, [a.id] if a.id else None, apply=bool(a.apply), auto=False)
+    if not r.get("ok", True):
+        block(r.get("error") or "cleanup_check_failed", (r.get("message") or "") + " — 아무것도 지우지 않았습니다(fail-closed).", plan=r.get("plan"))
+    if pc is not None and a.apply and not a.id:
+        try:
+            pr = subprocess.run([sys.executable, "-I", str(pc_script), "artifact-clean", "--apply", "--project", str(project)], capture_output=True, text=True, timeout=600)
+            pc = json.loads(pr.stdout)
+        except (OSError, subprocess.SubprocessError, ValueError) as e:
+            pc = {"ok": False, "error": "change_cleanup_failed", "message": type(e).__name__}
+    r["package_backups"] = pc
     r["kept"] = {k: v for k, v in r.get("kept", {}).items() if v}
     r["adhoc_artifact_dirs"] = adhoc_artifact_dirs(project)
     r["settings"] = {k: v for k, v in TP.retention_settings(project).items() if k != "errors"}
     if not a.apply:
         r["next"] = "목록을 확인한 뒤 artifact-clean --apply로 정리합니다(엔진 밖 폴더는 지우지 않음 — 사용자가 확인 후 정리)"
-    emit(r, 0 if not r.get("failed") else 2)
+    emit(r, 0 if not r.get("failed") and (pc is None or pc.get("ok")) else 2)
+
+
+def cmd_gitignore_check(a) -> None:
+    """권장 ignore 블록(엔진 관리 블록)과 프로젝트 .gitignore 비교(기본 dry-run — 아무것도 쓰지 않음). --apply --note: 표식 사이만 바꾸고
+    적용 전후 세 엔진 판정이 같은지 확인(다르면 되돌림). 블록 밖 사용자 규칙은 바꾸지 않습니다. 기존 프로젝트에 자동 적용하지 않습니다."""
+    import pd_gitignore as GI
+    project = Path(a.project).resolve()
+    try:
+        if not a.apply:
+            r = GI.plan(project)
+            r.pop("_new_text", None), r.pop("_cur_text", None)
+            r["applied"] = False
+            if r["change"]:
+                r["next"] = "차이·영향을 사용자에게 보여 주고 승인 문장을 받아 gitignore-check --apply --note \"<사용자 문장>\""
+            emit(r, 0 if r["ok"] else 2)
+        if not (a.note or "").strip():
+            block("note_required", "적용에는 사용자 승인 문장(--note)이 필요합니다.")
+        r = GI.apply(project, a.note.strip())
+    except TP.TempPathError as e:
+        block(e.code, e.message)
+    emit(r, 0 if r.get("ok") else 2)
 
 
 def cmd_start(a) -> None:
@@ -916,6 +957,36 @@ def cmd_status(a) -> None:
           **({"exploration": EX.exploration_summary(st)} if EX.exploration_summary(st) is not None else {})})
 
 
+def judgment_snapshot(project: Path, st: dict) -> dict:
+    """이관·정리 전후 비교용 판정 스냅샷(읽기 전용): 단계 승인·승인 체인·CR 판정·탐색 채택 근거·증거 무결성(역할·상태)·교차 검증·게이트.
+    표현만 다른 같은 판정(ok ↔ compacted_ok: 공식 이관 기록으로 확인된 요약본)은 같은 값으로 정규화합니다. 해시를 새로 계산해 통과시키지 않습니다."""
+    import pd_compact as CPm
+    import pd_screens as SCRm
+    ig = SCRm.evidence_integrity(project, st)
+    norm = lambda x: "ok" if x in SCRm.INTEGRITY_OK else x  # noqa: E731
+    cv = cross_verify(project, st)
+    gate = read_gate(project)
+    return {"overall": overall_status(st), "validity": st.get("validity"), "gate_ok": gate.get("ok"),
+            "stages": {k: {"status": v["status"], "revision": v["revision"], "approved_revision": (v.get("approved") or {}).get("revision")}
+                       for k, v in st["stages"].items()},
+            "cross_verify": {"consistent": cv.get("consistent"), "problems": sorted(map(str, cv.get("problems") or []))},
+            "chain_errors": CPm.CH.chain_errors(st), "verdicts": CPm._verdicts(st), "rules": CPm._round_rules(st), "quality": CPm._quality_inputs(st),
+            "integrity": {"ok": ig["ok"], "violations": len(ig["violations"]), "warnings": len(ig["warnings"]),
+                          # 대체된 제출(superseded)의 실행 파일 유무는 정보일 뿐 판정 입력이 아님(evidence_integrity: 경고·위반 없음) → 같은 의미로 비교
+                          "entries": sorted([e["cr"], e["run_id"], e["role"]] + (["info", "info", None] if e["role"] == "superseded" and norm(e.get("report")) in ("ok", "missing")
+                                                                               else [norm(e.get("report")), norm(e.get("spec")), e.get("raw")])
+                                            for e in ig["entries"])}}
+
+
+def cmd_judgment_snapshot(a) -> None:
+    """판정 스냅샷(읽기 전용 — 상태 파일·산출물을 쓰거나 지우지 않음). 이관·정리 명령이 엔진 간 전후 비교에 씁니다."""
+    project = Path(a.project).resolve()
+    st = load_state(project)
+    if st is None:
+        emit({"ok": True, "snapshot": {"absent": True}})
+    emit({"ok": True, "snapshot": judgment_snapshot(project, st)})
+
+
 def cmd_temp_dir(a) -> None:
     """TEMP 산출물 실행 폴더(저장소 밖). 상태·승인 파일은 읽지도 쓰지도 않습니다(docs/policies/artifact-retention.md)."""
     try:
@@ -968,6 +1039,7 @@ def main() -> None:
     add("preview-check", cmd_preview_check)
     s = add("preview-verify", cmd_preview_verify); s.add_argument("--timeout", type=int, default=600)
     add("status", cmd_status)
+    add("judgment-snapshot", cmd_judgment_snapshot)
     s = add("migrate", cmd_migrate); s.add_argument("--to", required=True); s.add_argument("--theme-file")
     s.add_argument("--confirm", action="store_true"); s.add_argument("--simulate-failure", action="store_true", help=argparse.SUPPRESS)
     s.add_argument("--enable-gate", choices=GATES)
@@ -1026,9 +1098,10 @@ def main() -> None:
     s.add_argument("--purpose"); s.add_argument("--keep", action="store_true"); s.add_argument("--note", default="")
     s.add_argument("--location", choices=("auto", "outside", "repo"), default="auto"); s.add_argument("--mark-keep")
     s = add("artifact-clean", cmd_artifact_clean); s.add_argument("--apply", action="store_true"); s.add_argument("--id")
+    s = add("gitignore-check", cmd_gitignore_check); s.add_argument("--apply", action="store_true"); s.add_argument("--note", default="")
     s = add("artifact-compact", CP.cmd_artifact_compact)
     s.add_argument("--apply", action="store_true"); s.add_argument("--note", default=""); s.add_argument("--restore")
-    s.add_argument("--release-archive"); s.add_argument("--accept-unstaged", action="store_true")
+    s.add_argument("--release-archive"); s.add_argument("--accept-unstaged", action="store_true"); s.add_argument("--accept-local-history", action="store_true")
     s = add("temp-clean", cmd_temp_clean)
     s.add_argument("--apply", action="store_true"); s.add_argument("--days", type=int); s.add_argument("--release")
     a = ap.parse_args()

@@ -1744,64 +1744,126 @@ def finalize(project: Path, pid: str) -> None:
           "next": "결과를 검토한 뒤 사용자가 커밋합니다(엔진은 커밋하지 않음)."})
 
 
-def cleanup_package_backups(project: Path, st: dict, only: str | None = None) -> dict | None:
-    """끝난 패키지(approved·abandoned)의 시작 전 미커밋 작업 보관본(.ai-workflow/changes/<CP>/pre/) 정리.
-    상태 저장과 복원이 끝난 뒤에만 부릅니다(중간 실패·재개 가능 상태 = finalizing·executing 등은 대상 아님).
-    - 보관본과 지금 작업 트리 내용이 같은 파일(복원됐거나 바뀌지 않음): 바로 지웁니다(정보 손실 없음)
-    - 내용이 다른 파일(패키지 이후 바뀐 사용자 작업의 원본일 수 있음): 끝난 뒤 보관 기한([retention] temp_days)이 지나면 지웁니다
-    [retention] auto=false면 아무것도 하지 않습니다. 실패는 결과로만 돌려줍니다(패키지 상태는 바꾸지 않음)."""
+def plan_package_backups(project: Path, st: dict, only: str | None = None, temp_days: int | None = None) -> dict:
+    """끝난 패키지(approved·abandoned)의 시작 전 미커밋 작업 보관본(.ai-workflow/changes/<CP>/pre/) 정리 계획(읽기 전용).
+    - 보관본과 지금 작업 트리 내용이 같은 파일(복원됐거나 바뀌지 않음): 삭제 대상(정보 손실 없음)
+    - 내용이 다른 파일(패키지 이후 바뀐 사용자 작업의 원본일 수 있음): 끝난 뒤 보관 기한([retention] temp_days)이 지나면 삭제 대상
+    진행 중·재개 가능 상태(finalizing·executing 등) 패키지는 대상이 아닙니다. 검사 중 예외는 호출자에게 그대로 올립니다(fail-closed)."""
+    import pd_temp as TP
+    import time as _t
+    days = TP.retention_settings(project)["temp_days"] if temp_days is None else temp_days
+    out = {"remove": [], "kept_changed": [], "dirs": []}
+    for pid, pk in sorted((st.get("packages") or {}).items()):
+        if (only and pid != only) or pk.get("status") not in ("approved", "abandoned"):
+            continue
+        pdir = project / WORK_DIR / pid
+        wdir = pdir / "pre"
+        if not wdir.is_dir() or wdir.is_symlink():
+            continue
+        ended = next((h.get("at") for h in reversed(pk.get("history") or []) if h.get("event") in ("finalized", "abandoned")), None)
+        try:
+            ended_ts = datetime.strptime(ended, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc).timestamp() if ended else None
+        except ValueError:
+            ended_ts = None
+        expired = ended_ts is not None and _t.time() - ended_ts > days * 86400
+        out["dirs"].append([pid, str(wdir)])
+        for f in sorted(x for x in wdir.rglob("*") if x.is_file() or x.is_symlink()):
+            rel = str(f.relative_to(wdir))
+            cur = project / rel
+            same = not f.is_symlink() and cur.is_file() and not cur.is_symlink() and sha256_file(cur) == sha256_file(f)
+            if same or expired:
+                out["remove"].append({"package": pid, "file": str(f), "root": str(wdir), "why": "same_as_worktree" if same else "expired",
+                                      "sha256": None if f.is_symlink() else sha256_file(f)})
+            else:
+                out["kept_changed"].append(f"{pid}:{rel}")
+    return out
+
+
+def cleanup_package_backups(project: Path, st: dict, only: str | None = None, apply: bool = True, auto: bool = True) -> dict | None:
+    """보관본 정리(계획 → 검사 → 삭제). 계획·검사 단계에서 실패하면 아무것도 지우지 않습니다(fail-closed). 삭제 직전 파일 해시가
+    계획과 다르면(검사 뒤 바뀜) 그 파일은 지우지 않습니다. auto=True면 [retention] auto=false일 때 아무것도 하지 않습니다.
+    패키지 상태는 바꾸지 않고, 결과만 돌려줍니다. 조회 명령(status·gate·judgment-snapshot)은 이 함수를 부르지 않습니다."""
     import pd_temp as TP
     try:
         sett = TP.retention_settings(project)
-        if not sett["auto"]:
+        if auto and not sett["auto"]:
             return None
-        import time as _t
-        out = {"removed_files": 0, "kept_changed": [], "failed": []}
-        for pid, pk in sorted((st.get("packages") or {}).items()):
-            if (only and pid != only) or pk.get("status") not in ("approved", "abandoned"):
-                continue
-            pdir = project / WORK_DIR / pid
-            wdir = pdir / "pre"
-            if not wdir.is_dir() or wdir.is_symlink():
-                continue
-            ended = next((h.get("at") for h in reversed(pk.get("history") or []) if h.get("event") in ("finalized", "abandoned")), None)
+        plan = plan_package_backups(project, st, only, sett["temp_days"])
+        # Build 검증 범위가 읽는 보관본은 보존(지우면 그 배치 검증이 무효). 확인 실패 = 삭제 0개
+        srefs = TP.build_scope_refs(project) if plan["remove"] or plan["dirs"] else set()
+    except Exception as e:  # noqa: BLE001 — 계획·검사 실패: 삭제 0개
+        return {"warning": "artifact_cleanup_failed", "error": f"{type(e).__name__}: {e}"[:200], "removed_files": 0}
+    in_scope = [x for x in plan["remove"] if os.path.relpath(x["file"], project) in srefs]
+    plan["remove"] = [x for x in plan["remove"] if x not in in_scope]
+    plan["kept_changed"] += [f"{x['package']}:{os.path.relpath(x['file'], x['root'])}(build_scope)" for x in in_scope]
+    out = {"removed_files": 0, "kept_changed": plan["kept_changed"], "failed": [], "plan": [x["file"] for x in plan["remove"]][:200]}
+    if not apply:
+        return out | {"applied": False}
+    for x in plan["remove"]:
+        f = Path(x["file"])
+        if x["sha256"] is not None and (not f.is_file() or f.is_symlink() or sha256_file(f) != x["sha256"]):
+            out["failed"].append({"path": x["file"], "error": "changed_since_check(검사 뒤 바뀜 — 지우지 않음)"})
+            continue
+        r = TP.safe_remove(project, f, Path(x["root"]))
+        out["removed_files"] += r["removed_files"]
+        out["failed"] += r["failed"]
+    for pid, wdir_s in plan["dirs"]:
+        wdir, pdir = Path(wdir_s), Path(wdir_s).parent
+        for d in sorted((x for x in wdir.rglob("*") if x.is_dir() and not x.is_symlink()), key=lambda x: len(x.parts), reverse=True):
             try:
-                ended_ts = datetime.strptime(ended, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc).timestamp() if ended else None
-            except ValueError:
-                ended_ts = None
-            expired = ended_ts is not None and _t.time() - ended_ts > sett["temp_days"] * 86400
-            for f in sorted(x for x in wdir.rglob("*") if x.is_file() or x.is_symlink()):
-                rel = str(f.relative_to(wdir))
-                cur = project / rel
-                same = not f.is_symlink() and cur.is_file() and not cur.is_symlink() and sha256_file(cur) == sha256_file(f)
-                if same or expired:
-                    r = TP.safe_remove(project, f, wdir)
-                    out["removed_files"] += r["removed_files"]
-                    out["failed"] += r["failed"]
-                else:
-                    out["kept_changed"].append(f"{pid}:{rel}")
-            for d in sorted((x for x in wdir.rglob("*") if x.is_dir() and not x.is_symlink()), key=lambda x: len(x.parts), reverse=True):
-                try:
-                    d.rmdir()
-                except OSError:
-                    pass
-            try:
-                wdir.rmdir()
-                if [x.name for x in pdir.iterdir()] == [".gitignore"]:
-                    (pdir / ".gitignore").unlink()
-                    pdir.rmdir()
+                d.rmdir()
             except OSError:
                 pass
-        if out["removed_files"] or out["failed"]:
-            TP.log_cleanup(project, {"kind": "package_backup", "removed": out["removed_files"], "kept_changed": out["kept_changed"][:20],
-                                     "failed": out["failed"][:20]})
-        if not (out["removed_files"] or out["failed"] or out["kept_changed"]):
-            return None
-        if out["kept_changed"]:
-            out["note"] = f"작업 트리와 내용이 다른 보관본은 끝난 뒤 {sett['temp_days']}일 동안 보관합니다(사용자 작업 원본일 수 있음)"
-        return out
-    except Exception as e:  # noqa: BLE001 — 정리 실패 격리(패키지 결과에 영향 없음)
-        return {"warning": "artifact_cleanup_failed", "error": f"{type(e).__name__}: {e}"[:200]}
+        try:
+            wdir.rmdir()
+            if [x.name for x in pdir.iterdir()] == [".gitignore"] and os.path.relpath(pdir / ".gitignore", project) not in srefs:
+                (pdir / ".gitignore").unlink()
+                pdir.rmdir()
+        except OSError:
+            pass
+    if out["removed_files"] or out["failed"]:
+        TP.log_cleanup(project, {"kind": "package_backup", "removed": out["removed_files"], "kept_changed": out["kept_changed"][:20],
+                                 "failed": out["failed"][:20]})
+    if not (out["removed_files"] or out["failed"] or out["kept_changed"]):
+        return None
+    if out["kept_changed"]:
+        out["note"] = f"작업 트리와 내용이 다른 보관본은 끝난 뒤 {sett['temp_days']}일 동안 보관합니다(사용자 작업 원본일 수 있음)"
+    return out | {"applied": True}
+
+
+def cmd_artifact_clean(project: Path, a) -> None:
+    """끝난 패키지의 시작 전 보관본(pre/) 정리 — 기본은 계획만(읽기 전용), --apply로 삭제. finalize·abandon 뒤 자동 정리와 같은 규칙이며
+    [retention] auto=false여도 이 명령은 동작합니다. 조회 명령(status)은 더 이상 정리하지 않습니다."""
+    st = load(project) if (project / STATE_REL).is_file() else {}
+    r = cleanup_package_backups(project, st, None, apply=bool(a.apply), auto=False) or {"removed_files": 0, "kept_changed": [], "failed": [], "plan": []}
+    if r.get("warning"):
+        emit({"ok": False, "error": r["warning"], "message": "정리 계획·검사에 실패해 아무것도 지우지 않았습니다(fail-closed).", **r}, 2)
+    emit({"ok": not r.get("failed"), "applied": bool(a.apply), **r,
+          **({} if a.apply else {"next": "목록을 확인한 뒤 artifact-clean --apply로 정리합니다"})}, 0 if not r.get("failed") else 2)
+
+
+def judgment_snapshot(project: Path) -> dict:
+    """이관·정리 전후 비교용 판정 스냅샷(읽기 전용): 패키지 상태·계약 승인·영향 digest·그래프 무결성·게이트(진행 중·유예 검증)·펼친 상태 digest."""
+    st = load(project) if (project / STATE_REL).is_file() else {}
+    pk_out = {}
+    for pid, pk in (st.get("packages") or {}).items():
+        if not isinstance(pk, dict):
+            continue
+        pk_out[pid] = {"status": pk.get("status"),
+                       "contract_approvals": [[x.get("revision"), x.get("digest"), x.get("impact_digest"), x.get("contract_sha256")]
+                                              for x in pk.get("contract_approvals") or []],
+                       "final": [(pk.get("final") or {}).get("digest"), bool((pk.get("final") or {}).get("statement"))],
+                       "impact_digest": (pk.get("impact") or {}).get("digest"),
+                       "graph_integrity": impact_basis(pk).get("graph_integrity")}
+    act = {k: v["status"] for k, v in (st.get("packages") or {}).items() if v.get("status") in ACTIVE}
+    dfr = deferred_checks(project, st) if (project / ".ai-workflow/build.json").is_file() else {}
+    return {"enabled": bool(st.get("enabled")), "packages": pk_out, "gate": {"active": act, "deferred": dfr},
+            "verdict_view": _verdict_view(st) if st else None}
+
+
+def cmd_judgment_snapshot(project: Path, a) -> None:
+    """판정 스냅샷(읽기 전용 — 상태 파일·보관본을 쓰거나 지우지 않음)."""
+    emit({"ok": True, "snapshot": judgment_snapshot(project) if (project / STATE_REL).is_file() else {"absent": True}})
 
 
 def save_step(project: Path, pid: str, name: str, done: bool, detail) -> None:
@@ -1922,8 +1984,7 @@ def cmd_abandon(project: Path, a) -> None:
 
 
 def cmd_status(project: Path, a) -> None:
-    st = load(project)
-    cleanup_package_backups(project, st)  # 끝난 패키지의 보관 기한 지난 보관본(상태 파일은 쓰지 않음)
+    st = load(project)  # 조회 전용: 정리·저장하지 않음(보관본 정리는 artifact-clean·finalize·abandon)
     if a.id:
         pk = get_pkg(st, a.id)
         emit({"ok": True, "package": {k: v for k, v in pk.items()}, "impact_basis": impact_basis(pk)})
@@ -1998,6 +2059,8 @@ def _compaction_preconditions(project: Path, st: dict) -> list[str]:
                 continue
             if isinstance(x, dict) and TP.pid_alive(x.get("pid")):
                 probs.append(f"사용 중인 TEMP 실행이 있습니다(다른 세션): {d}")
+    for loc in TP.interrupted_archives(project):
+        probs.append(f"중단된 이관이 있습니다(적용 중 표시가 남음): {loc} — 해당 엔진의 --restore로 먼저 복구합니다")
     return probs
 
 
@@ -2041,7 +2104,7 @@ def cmd_state_compact(project: Path, a) -> None:
         raise Blocked("not_enabled", f"{STATE_REL}이 없습니다.")
     if getattr(a, "release_archive", None):
         try:
-            emit(TP.archive_release(project, a.release_archive))
+            emit(TP.archive_release(project, a.release_archive, bool(getattr(a, "accept_local_history", False)), a.note or ""))
         except TP.TempPathError as e:
             raise Blocked(e.code, e.message)
     if a.restore:
@@ -2050,19 +2113,21 @@ def cmd_state_compact(project: Path, a) -> None:
         chk = TP.archive_read(project, a.restore)
         if not chk["ok"] or (chk["manifest"] or {}).get("engine") != "product-change":
             raise Blocked("archive_invalid", "/product-change 이관 보관소를 확인할 수 없습니다.", problems=chk["problems"])
-        try:
-            after = json.loads((Path(a.restore) / "AFTER.json").read_text(encoding="utf-8"))["files"]
-        except (OSError, ValueError, KeyError):
-            raise Blocked("archive_incomplete", "이관 완료 기록(AFTER.json)이 없습니다(이관이 끝나지 않았거나 이미 복구됨).")
-        if any(not (project / r).is_file() or sha256_file(project / r) != h for r, h in after.items()):
-            raise Blocked("changed_since_compaction", "이관 뒤 파일이 바뀌어 되돌리면 이후 변경이 사라집니다. 되돌리지 않습니다.")
+        interrupted = (Path(a.restore) / TP.APPLYING_MARK).is_file()
+        if not interrupted:
+            try:
+                after = json.loads((Path(a.restore) / "AFTER.json").read_text(encoding="utf-8"))["files"]
+            except (OSError, ValueError, KeyError):
+                raise Blocked("archive_incomplete", "이관 완료 기록(AFTER.json)이 없습니다(이관이 끝나지 않았거나 이미 복구됨).")
+            if any(not (project / r).is_file() or sha256_file(project / r) != h for r, h in after.items()):
+                raise Blocked("changed_since_compaction", "이관 뒤 파일이 바뀌어 되돌리면 이후 변경이 사라집니다. 되돌리지 않습니다.")
         restored = TP.archive_restore_files(project, a.restore)
         st = load(project)
-        st.setdefault("migrations", []).append({"event": "restored", "at": now(), "note": a.note.strip(),
+        st.setdefault("migrations", []).append({"event": "restored", "at": now(), "note": a.note.strip(), "interrupted": interrupted,
                                                 "archive": {"location": a.restore, "manifest_sha256": chk["manifest_sha256"]}})
         save(project, st)
-        (Path(a.restore) / "AFTER.json").rename(Path(a.restore) / "RESTORED.json")
-        emit({"ok": True, "restored": restored})
+        (Path(a.restore) / (TP.APPLYING_MARK if interrupted else "AFTER.json")).rename(Path(a.restore) / "RESTORED.json")
+        emit({"ok": True, "restored": restored, "interrupted": interrupted})
     pre = _compaction_preconditions(project, st)
     before_bytes = (project / STATE_REL).stat().st_size
     sim = dict(st, schema=SCHEMA_V2)
@@ -2071,52 +2136,66 @@ def cmd_state_compact(project: Path, a) -> None:
     graphs = sum(1 for pk in (st.get("packages") or {}).values() if isinstance(pk, dict) for h, k in _impacts(pk)
                  if isinstance(h.get(k), dict) and isinstance(h[k].get("items"), list))
     dirty = [STATE_REL] if _index_differs(project, STATE_REL) else []
+    pred = []
+    if change:  # 판정 예측(읽기 전용): 펼친 상태가 같은지(무손실) + change.json이 Build 검증 범위의 입력인지
+        try:
+            rt = expand_state(json.loads(json.dumps(compact_state(dict(st, schema=SCHEMA_V2)), ensure_ascii=False)))
+            if _verdict_view(rt) != _verdict_view(st):
+                pred.append("펼친 상태가 이관 전과 다릅니다(영향 그래프 정규화가 무손실이 아님)")
+            if STATE_REL in TP.build_scope_refs(project):
+                pred.append(f"{STATE_REL}: Build 검증 범위가 읽는 파일입니다(이관하면 그 배치 검증이 무효가 됨 — 먼저 /product-build state-compact로 범위를 고정)")
+        except TP.TempPathError as e:
+            pred.append(f"Build 검증 범위를 확인할 수 없습니다(fail-closed): {e.message}")
     out = {"ok": True, "applied": False, "engine": "product-change", "schema": {"from": st.get("schema"), "to": SCHEMA_V2, "change": change},
            "impact_graphs": graphs, "state_bytes": {"before": before_bytes, "after_estimate": after_est},
-           "saving_bytes": before_bytes - after_est if change else 0, "preconditions": pre, "unstaged_changes": dirty,
-           "archives": TP.archives(project)}
+           "saving_bytes": before_bytes - after_est if change else 0, "preconditions": pre, "predicted_judgment_changes": pred,
+           "unstaged_changes": dirty, "archives": TP.archives(project)}
     if not a.apply:
         out["next"] = ("이관할 항목이 없습니다." if not change else
+                       "판정 변화가 예측되어 적용할 수 없습니다(predicted_judgment_changes)." if pred else
                        "계획(대상·예상 절감)을 사용자에게 보여 주고 승인 문장을 받아 state-compact --apply --note \"<사용자 문장>\"")
         emit(out)
     if not (a.note or "").strip():
         raise Blocked("note_required", "이관 적용에는 사용자 승인 문장(--note)이 필요합니다.")
     if pre:
         raise Blocked("compaction_preconditions", "지금은 이관할 수 없습니다.", problems=pre)
-    if dirty and not a.accept_unstaged:
-        raise Blocked("unstaged_changes", "작업 트리 파일이 스테이징본과 다릅니다. 확인 후 --accept-unstaged로 다시 실행합니다.", files=dirty)
+    if pred:
+        raise Blocked("judgment_change_predicted", "이관하면 판정이 달라지는 것으로 예측되어 적용하지 않습니다(아무것도 쓰지 않음).", changes=pred)
     if not change:
         emit(out | {"next": "이관할 항목이 없습니다(반복 실행 안전)."})
-    before = _verdict_view(st)
-    digests = {pid: (pk.get("impact") or {}).get("digest") for pid, pk in (st.get("packages") or {}).items()}
+    if dirty and not a.accept_unstaged:
+        raise Blocked("unstaged_changes", "작업 트리 파일이 스테이징본과 다릅니다. 확인 후 --accept-unstaged로 다시 실행합니다.", files=dirty)
+    note = a.note.strip()
     sha_before = sha256_file(project / STATE_REL)
-    arc = TP.archive_create(project, [STATE_REL], f"state-compact: {a.note.strip()}"[:300], {"engine": "product-change", "state_sha256_before": sha_before})
-    archive = {"location": arc["location"], "manifest_sha256": arc["manifest_sha256"]}
-    st["schema"] = SCHEMA_V2
-    st.setdefault("migrations", []).append({"event": "compacted", "at": now(), "note": a.note.strip(), "schema": [out["schema"]["from"], SCHEMA_V2],
-                                            "state_sha256_before": sha_before, "archive": archive})
-    problems = []
-    try:
-        save(project, st)
+
+    def do(archive: dict) -> list[str]:
+        cur = load(project)
+        before = _verdict_view(cur)
+        digests = {pid: (pk.get("impact") or {}).get("digest") for pid, pk in (cur.get("packages") or {}).items()}
+        cur["schema"] = SCHEMA_V2
+        cur.setdefault("migrations", []).append({"event": "compacted", "at": now(), "note": note, "schema": [out["schema"]["from"], SCHEMA_V2],
+                                                 "state_sha256_before": sha_before, "archive": archive})
+        save(project, cur)
         if os.environ.get("AIW_SIMULATE_COMPACT_FAIL") == "after_save":  # 테스트 전용: 자동 복구 확인
             raise RuntimeError("(시뮬레이션) after_save 실패")
+        if os.environ.get("AIW_SIMULATE_COMPACT_FAIL") == "crash_after_save":  # 테스트 전용: 중단(적용 중 표시 남음)
+            os._exit(3)
         st2 = load(project)
+        problems = []
         if _verdict_view(st2) != before:
             problems.append("펼친 상태가 이관 전과 다릅니다")
         if {pid: (pk.get("impact") or {}).get("digest") for pid, pk in (st2.get("packages") or {}).items()} != digests:
             problems.append("영향 digest가 이관 전과 다릅니다")
         if any(impact_basis(pk).get("graph_integrity") for pk in (st2.get("packages") or {}).values()):
             problems.append("영향 그래프 무결성 확인 실패")
-    except Blocked:
-        raise
-    except Exception as e:  # noqa: BLE001 — 어떤 실패든 원상 복구
-        problems.append(f"{type(e).__name__}: {e}"[:300])
-    if problems:
-        restored = TP.archive_restore_files(project, arc["location"])
-        emit(out | {"applied": False, "result": {"ok": False, "rolled_back": True, "restored": restored, "problems": problems, "archive": archive}}, 2)
-    after = {STATE_REL: sha256_file(project / STATE_REL)}
-    TP.atomic_write_bytes(Path(arc["location"]) / "AFTER.json", (json.dumps({"files": after, "at": now()}, indent=2) + "\n").encode())
-    emit(out | {"applied": True, "result": {"ok": True, "archive": archive, "after": after,
+        return problems
+    try:
+        r = TP.guarded_apply(project, "product-change", [STATE_REL], note, {"engine": "product-change", "state_sha256_before": sha_before}, do)
+    except TP.TempPathError as e:
+        raise Blocked(e.code, e.message)
+    if not r["ok"]:
+        emit(out | {"applied": False, "result": r}, 2)
+    emit(out | {"applied": True, "result": {"ok": True, "archive": r["archive"], "after": r["after"],
                                             "state_bytes": {"before": before_bytes, "after": (project / STATE_REL).stat().st_size}}})
 
 
@@ -2126,7 +2205,8 @@ def main() -> None:
     cmds = {"enable": cmd_enable, "plan": cmd_plan, "open": cmd_open, "amend-contract": cmd_amend, "approve-contract": cmd_approve_contract,
             "snapshot-planning": cmd_snapshot_planning, "snapshot-plan": cmd_snapshot_plan, "review": cmd_review, "check": cmd_check,
             "regression": cmd_regression, "submit-final": cmd_submit_final, "approve-final": cmd_approve_final, "finalize": cmd_finalize,
-            "resume": cmd_resume, "abandon": cmd_abandon, "status": cmd_status, "gate": cmd_gate, "state-compact": cmd_state_compact}
+            "resume": cmd_resume, "abandon": cmd_abandon, "status": cmd_status, "gate": cmd_gate, "state-compact": cmd_state_compact,
+            "judgment-snapshot": cmd_judgment_snapshot, "artifact-clean": cmd_artifact_clean}
     for name, fn in cmds.items():
         s = sub.add_parser(name)
         s.add_argument("--project", required=True)
@@ -2134,7 +2214,10 @@ def main() -> None:
         if name == "state-compact":
             s.add_argument("--apply", action="store_true"); s.add_argument("--note", default=""); s.add_argument("--restore")
             s.add_argument("--release-archive"); s.add_argument("--accept-unstaged", action="store_true"); s.add_argument("--all", action="store_true")
-        if name not in ("enable", "plan", "open", "gate", "state-compact"):
+            s.add_argument("--accept-local-history", action="store_true")
+        if name == "artifact-clean":
+            s.add_argument("--apply", action="store_true")
+        if name not in ("enable", "plan", "open", "gate", "state-compact", "judgment-snapshot", "artifact-clean"):
             s.add_argument("--id", required=name != "status")
         if name in ("enable",):
             s.add_argument("--confirm", action="store_true")

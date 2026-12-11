@@ -552,16 +552,26 @@ def t_design_flow(root: Path) -> None:
     check("D13 상태 기록 뒤 중단: 리포트는 아직 원본(무결성 ok — 원래 해시 그대로), 이관 기록은 남음", code == 3 and sha(rp1) == sha_rep
           and ig_mid["ok"] and c1 in [e["cr"] for e in ig_mid["entries"] if e["report"] == "ok"]
           and st_mid["changes"]["items"][c1].get("evidence_compaction"), (code, x))
+    import pd_temp as TP
     code, dry2 = pd(d, "artifact-compact")
-    code2, x = pd(d, "artifact-compact", "--apply", "--note", "이관 마무리(시뮬레이션)", "--accept-unstaged")  # 중단으로 상태 파일이 스테이징본과 다름
+    code2, x2 = pd(d, "artifact-compact", "--apply", "--note", "이관 마무리(시뮬레이션)", "--accept-unstaged")
+    mid = next(a_["location"] for a_ in TP.archives(d) if a_.get("interrupted"))
+    check("D13b 중단된 이관이 있으면 재실행을 막음(적용 중 표시 — 자동 마무리하지 않고 --restore 먼저)",
+          any("중단된 이관" in p_ for p_ in dry2["preconditions"]) and code2 == 2 and x2.get("error") == "compaction_preconditions", (dry2.get("preconditions"), x2))
+    code, x = pd(d, "artifact-compact", "--release-archive", mid)
+    check("D13c 중단된 이관의 보관소는 해제할 수 없음(복구 근거)", code == 2 and x.get("error") == "archive_in_use" and Path(mid).is_dir(), x)
+    code, x = pd(d, "artifact-compact", "--restore", mid, "--note", "중단 복구(시뮬레이션)")
+    check("D13d 중단 복구: 이관 직전 원본(상태·리포트 해시)으로 되돌리고 적용 중 표시 정리", code == 0 and x.get("interrupted")
+          and sha(rp1) == sha_rep and not TP.interrupted_archives(d), x)
+    code2, x = pd(d, "artifact-compact", "--apply", "--note", "이관 다시(시뮬레이션)", "--accept-unstaged")  # 복구 기록으로 상태 파일이 스테이징본과 다름
     st1 = state(d)
     ig1 = SCR.evidence_integrity(d, st1)
     e1 = next(e for e in ig1["entries"] if e["cr"] == c1)
     comp = st1["changes"]["items"][c1]["evidence_compaction"][sv1["run_id"]]
-    check("D14 재실행이 같은 요약본으로 마무리: 리포트 v2, 무결성 compacted_ok(원래 해시 = 기록, 지금 해시 = 이관 기록), 체인·승인 해시 그대로",
-          code == 0 and dry2["reports"][0]["pending_write"] and code2 == 0 and x["applied"] and e1["report"] == "compacted_ok"
+    check("D14 복구 뒤 재적용: 리포트 v2, 무결성 compacted_ok(원래 해시 = 기록, 지금 해시 = 이관 기록), 체인·승인 해시 그대로",
+          code2 == 0 and x["applied"] and e1["report"] == "compacted_ok"
           and comp["original_sha256"] == sha_rep and comp["compact_sha256"] == sha(rp1)
-          and st1["changes"]["chain"][0]["screen_verification"]["report_sha256"] == sha_rep and not CPm.CH.chain_errors(st1), (dry2.get("reports"), x.get("result"), e1))
+          and st1["changes"]["chain"][0]["screen_verification"]["report_sha256"] == sha_rep and not CPm.CH.chain_errors(st1), (x.get("result"), e1))
     sv1b = st1["changes"]["items"][c1]["verification"]["screen_verification"]
     vc = st1["changes"]["items"][c1]["state_compaction"]["verification"]
     check("D15 끝난 CR 검증 기록: 결과별 기록 → 개수, 원래 검증 digest = 체인의 verification_digest(승인 해시 보존), 새 digest 별도 기록",
@@ -577,7 +587,7 @@ def t_design_flow(root: Path) -> None:
           and sha(d / ".ai-workflow/design.json") == sha_c_state and sha(rp1) == sha_c_rep, x)
     last = st1["state_compaction"][-1]["archive"]["location"]
     code, x = pd(d, "artifact-compact", "--release-archive", last)
-    check("D18 이관 원본(중단 뒤 상태 파일)을 Git에서 같은 SHA-256으로 복구할 수 없으면 보관소를 지우지 않음(기간과 무관)",
+    check("D18 이관 원본(복구 기록이 붙은 상태 파일)을 Git에서 같은 SHA-256으로 복구할 수 없으면 보관소를 지우지 않음(기간과 무관)",
           code == 2 and x.get("error") == "archive_not_recoverable" and Path(last).is_dir(), x)
     code, x = pd(d, "artifact-compact", "--restore", last, "--note", "되돌려 주세요(시뮬레이션)")
     st2 = state(d)
@@ -588,8 +598,12 @@ def t_design_flow(root: Path) -> None:
     DC.commit(d, "before compaction")
     code, x = pd(d, "artifact-compact", "--apply", "--note", "이관 승인(시뮬레이션)")
     arc = x["result"]["archive"]["location"]
-    code2, r = pd(d, "artifact-compact", "--release-archive", arc)
-    check("D21 이관 원본이 모두 Git HEAD에서 같은 SHA-256으로 복구되면 보관소를 정리할 수 있음", code == 0 and code2 == 0 and not Path(arc).exists(), r)
+    code2, r2 = pd(d, "artifact-compact", "--release-archive", arc)
+    code3, r3 = pd(d, "artifact-compact", "--release-archive", arc, "--accept-local-history")
+    code4, r4 = pd(d, "artifact-compact", "--release-archive", arc, "--accept-local-history", "--note", "원격 없는 시험 저장소 — 로컬 이력만으로 해제(위험 확인)")
+    check("D21 원본이 로컬 커밋에만 있으면 기본 해제 거부, 위험 확인(--accept-local-history)+사용자 문장이 있을 때만 해제",
+          code == 0 and code2 == 2 and r2.get("error") == "archive_local_history_only" and code3 == 2
+          and code4 == 0 and not Path(arc).exists() and set(r4.get("grades", {}).values()) == {"local_only"}, (r2, r3, r4))
     code, ck = pd(d, "check")
     check("D22 최종: check 일관·체인 정상·무결성 위반 없음", code == 0 and ck["changes"]["chain_ok"] and not (ck.get("evidence_integrity") or {}).get("violations"),
           ck.get("evidence_integrity"))

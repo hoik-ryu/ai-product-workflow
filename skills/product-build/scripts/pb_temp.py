@@ -449,6 +449,10 @@ def release(project: Path, run_dir: str) -> dict:
     txt = _state_text(project)
     if str(d) in txt or os.path.relpath(d, project) in txt:
         raise TempPathError("temp_referenced", "상태 파일(build/design/change.json)이 이 폴더를 참조합니다. 지우지 않습니다.")
+    if _inside(d, project):  # 저장소 안 폴백: Build 검증 범위가 읽는 폴더면 지우지 않음(확인 실패도 지우지 않음)
+        rel = os.path.relpath(d, project) + "/"
+        if any(r.startswith(rel) for r in build_scope_refs(project)):
+            raise TempPathError("temp_build_scope", "Build 검증 범위가 읽는 폴더입니다(지우면 그 배치 검증이 무효). 지우지 않습니다.")
     r = safe_remove(project, d, base / "runs")
     log_cleanup(project, {"kind": "temp_release", "path": str(d), "bytes": r["bytes"], "failed": r["failed"]})
     return {"ok": not r["failed"], "released": str(d), "removed_files": r["removed_files"], "bytes_removed": r["bytes"], "failed": r["failed"],
@@ -488,6 +492,16 @@ def clean(project: Path, apply: bool = False, days: int | None = None) -> dict:
                 recent += 1
                 continue
             expired.append((base, d, idle))
+    in_repo = [d for _, d, _ in expired if _inside(d, project)]
+    if in_repo:  # 저장소 안 폴백 TEMP: Build 검증 범위가 읽는 폴더는 보존, 확인 실패 = 아무것도 지우지 않음(fail-closed)
+        try:
+            srefs = build_scope_refs(project)
+        except TempPathError as e:
+            return {"ok": False, "applied": False, "error": e.code, "message": e.message, "expired": [str(d) for _, d, _ in expired][:200],
+                    "expired_count": len(expired), "removed": 0, "bytes_removed": 0, "failed": []}
+        scoped = [x for x in expired if _inside(x[1], project) and any(r.startswith(os.path.relpath(x[1], project) + "/") for r in srefs)]
+        expired = [x for x in expired if x not in scoped]
+        referenced += len(scoped)
     out = {"ok": True, "applied": bool(apply), "retention_days": days, "expired": [str(d) for _, d, _ in expired][:200],
            "expired_count": len(expired), "bytes_expired": sum(tree_size(d) for _, d, _ in expired),
            "kept_marked": kept, "active": active, "recent": recent, "referenced": referenced, "removed": 0, "bytes_removed": 0, "failed": []}
@@ -547,7 +561,11 @@ def archive_create(project: Path, rels: list[str], note: str, meta: dict) -> dic
         if _sha_file(dst) != h:
             raise TempPathError("archive_copy_mismatch", f"보관 사본의 해시가 원본과 다릅니다: {rel}")
         files[rel] = {"sha256": h, "bytes": len(data)}
-    man = {"format": ARCHIVE_FORMAT, "project": str(project), "created_at": _now(), "note": note, "files": files, **meta}
+    gi = git_origin(project)
+    for rel, f in files.items():  # manifest v2: 같은 내용이 원본 커밋에 있으면 그 blob(복구 경로). 없으면 None(커밋 전 원본 — 보관소만 원본)
+        f["git_blob"] = _commit_blob(project, gi["origin_commit"], rel, f["sha256"]) if gi.get("origin_commit") else None
+    man = {"format": ARCHIVE_FORMAT, "manifest_version": 2, "project": str(project), "created_at": _now(), "note": note, "files": files,
+           "git": gi, **meta}
     raw = (json.dumps(man, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
     (d / ARCHIVE_MANIFEST).write_bytes(raw)
     return {"location": str(d), "manifest_sha256": hashlib.sha256(raw).hexdigest(), "files": files}
@@ -587,45 +605,197 @@ def archive_restore_files(project: Path, location: str, rels: list[str] | None =
     return out
 
 
-def git_head_sha256(project: Path, rel: str) -> str | None:
-    """Git HEAD에 커밋된 파일 내용의 SHA-256(없으면 None)."""
+def _git(project: Path, *args, timeout: int = 60):
     try:
-        p = subprocess.run(["git", "-C", str(project), "show", f"HEAD:{rel}"], capture_output=True, timeout=120)
+        return subprocess.run(["git", "-C", str(project), *args], capture_output=True, timeout=timeout)
     except (OSError, subprocess.SubprocessError):
         return None
-    return hashlib.sha256(p.stdout).hexdigest() if p.returncode == 0 else None
+
+
+def _git_out(project: Path, *args) -> str | None:
+    p = _git(project, *args)
+    return p.stdout.decode("utf-8", "replace").strip() if p is not None and p.returncode == 0 else None
+
+
+def git_origin(project: Path) -> dict:
+    """보관소를 만들 때의 Git 기준(manifest v2): HEAD 커밋·브랜치·upstream·shallow 여부. Git 저장소가 아니면 origin_commit=None."""
+    head = _git_out(project, "rev-parse", "--verify", "--quiet", "HEAD^{commit}")
+    if not head:
+        return {"origin_commit": None}
+    branch = _git_out(project, "symbolic-ref", "--quiet", "--short", "HEAD")
+    up = _git_out(project, "rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{upstream}") if branch else None
+    return {"origin_commit": head, "branch": branch, "detached": branch is None, "upstream": up,
+            "upstream_commit": _git_out(project, "rev-parse", "--verify", "--quiet", "@{upstream}^{commit}") if up else None,
+            "shallow": _git_out(project, "rev-parse", "--is-shallow-repository") == "true"}
+
+
+def _blob_sha256(project: Path, oid: str) -> str | None:
+    """blob을 실제로 꺼낸 내용의 SHA-256(복원 검증). 꺼낼 수 없으면 None."""
+    p = _git(project, "cat-file", "blob", oid, timeout=120)
+    return hashlib.sha256(p.stdout).hexdigest() if p is not None and p.returncode == 0 else None
+
+
+def _commit_blob(project: Path, commit: str, rel: str, sha256: str) -> str | None:
+    """commit에 있는 rel의 blob ID — 그 blob을 꺼낸 내용의 SHA-256이 sha256과 같을 때만."""
+    oid = _git_out(project, "rev-parse", "--verify", "--quiet", f"{commit}:{rel}")
+    return oid if oid and _blob_sha256(project, oid) == sha256 else None
+
+
+def git_head_sha256(project: Path, rel: str) -> str | None:
+    """Git HEAD에 커밋된 파일 내용의 SHA-256(없으면 None). (호환용 — 보관소 해제 판정은 archive_recoverability)"""
+    p = _git(project, "show", f"HEAD:{rel}", timeout=120)
+    return hashlib.sha256(p.stdout).hexdigest() if p is not None and p.returncode == 0 else None
+
+
+RECOVERY_HISTORY_DEPTH = 50  # manifest v1(원본 커밋 기록 없음)·v2 기록 blob이 없을 때 파일 이력에서 찾아볼 최근 커밋 수
+GRADE_RANK = {"durable": 0, "local_only": 1, "detached_only": 2, "unreachable": 3, "lfs": 4, "not_in_git": 5, "unknown": 6}
+RELEASABLE = ("durable", "local_only")  # local_only는 사용자 확인 문장이 있을 때만
+
+
+def _reach(project: Path, commit: str) -> dict:
+    """커밋이 어디서 도달 가능한지: 원격 추적 참조(마지막 fetch 기준)·로컬 브랜치·태그·HEAD."""
+    def refs(prefix: str) -> list[str]:
+        o = _git_out(project, "for-each-ref", "--contains", commit, "--format=%(refname)", prefix)
+        return [x for x in (o or "").splitlines() if x and not x.endswith("/HEAD")]
+    anc = _git(project, "merge-base", "--is-ancestor", commit, "HEAD")
+    return {"remotes": refs("refs/remotes"), "branches": refs("refs/heads"), "tags": refs("refs/tags"),
+            "head": anc is not None and anc.returncode == 0}
+
+
+def _grade(reach: dict) -> str:
+    if reach["remotes"]:
+        return "durable"
+    if reach["branches"] or reach["tags"]:
+        return "local_only"
+    if reach["head"]:
+        return "detached_only"  # 브랜치 없이 HEAD에서만 도달(브랜치 전환·gc 뒤 잃을 수 있음)
+    return "unreachable"
+
+
+def _file_recovery(project: Path, rel: str, f: dict, gi: dict) -> dict:
+    """보관 원본 한 파일의 Git 복구 경로: 원본 커밋(v2 기록) → HEAD → 파일 이력 최근 N개 커밋 순서로, blob을 실제로 꺼내 SHA-256을 대조합니다.
+    가장 오래 보존되는 경로(원격 도달)를 고릅니다."""
+    want = f.get("sha256")
+    out = {"grade": "not_in_git", "commit": None, "blob": None, "refs": None, "searched": 0}
+    if _git_out(project, "rev-parse", "--git-dir") is None:
+        return out | {"grade": "unknown", "why": "Git 저장소가 아니거나 Git을 실행할 수 없습니다"}
+    if (_git_out(project, "check-attr", "filter", "--", rel) or "").endswith(": lfs"):
+        return out | {"grade": "lfs", "why": "Git LFS 경로는 blob이 포인터라 원본 복구를 확인할 수 없습니다"}
+    cands = []
+    if gi.get("origin_commit"):
+        cands.append(gi["origin_commit"])
+    head = _git_out(project, "rev-parse", "--verify", "--quiet", "HEAD^{commit}")
+    if head:
+        cands.append(head)
+    log = _git_out(project, "log", "--all", f"-n{RECOVERY_HISTORY_DEPTH}", "--format=%H", "--", rel)
+    cands += (log or "").splitlines()
+    seen, best = set(), None
+    for c in cands:
+        if not c or c in seen:
+            continue
+        seen.add(c)
+        out["searched"] += 1
+        oid = f.get("git_blob") if c == gi.get("origin_commit") and f.get("git_blob") else _git_out(project, "rev-parse", "--verify", "--quiet", f"{c}:{rel}")
+        if not oid or _git_out(project, "rev-parse", "--verify", "--quiet", f"{c}:{rel}") != oid or _blob_sha256(project, oid) != want:
+            continue
+        r = _reach(project, c)
+        g = _grade(r)
+        if best is None or GRADE_RANK[g] < GRADE_RANK[best["grade"]]:
+            best = {"grade": g, "commit": c, "blob": oid, "refs": r}
+        if g == "durable":
+            break
+    if best:
+        out.update(best)
+    if gi.get("shallow") or _git_out(project, "rev-parse", "--is-shallow-repository") == "true":
+        out["shallow"] = True  # 이력이 잘린 복제본: 찾지 못한 원본이 실제로 없는지 확인할 수 없음
+    return out
 
 
 def archive_recoverability(project: Path, location: str) -> dict:
-    """보관 원본마다 Git HEAD에서 같은 SHA-256으로 복구할 수 있는지. 해시 목록만 있는 것과 원본을 실제로 검증할 수 있는 것을 구분합니다."""
+    """보관 원본마다 Git에서 같은 SHA-256으로 복구할 수 있는지와 그 지속성 등급(manifest v1·v2 모두).
+    durable = 원격 추적 참조에서 도달, local_only = 로컬 브랜치·태그에서만, detached_only·unreachable·lfs·not_in_git·unknown = 해제 불가."""
     chk = archive_read(project, location)
-    files = (chk.get("manifest") or {}).get("files") or {}
-    rec = {rel: git_head_sha256(project, rel) == f.get("sha256") for rel, f in files.items()}
-    return {"ok": chk["ok"], "problems": chk["problems"], "git_recoverable": sorted(k for k, v in rec.items() if v),
-            "archive_only": sorted(k for k, v in rec.items() if not v), "all_git_recoverable": bool(rec) and all(rec.values())}
+    man = chk.get("manifest") or {}
+    gi = man.get("git") or {}
+    files = {rel: _file_recovery(project, rel, f, gi) for rel, f in (man.get("files") or {}).items()}
+    grades = {rel: x["grade"] for rel, x in files.items()}
+    git_ok = sorted(k for k, g in grades.items() if g in RELEASABLE)
+    return {"ok": chk["ok"], "problems": chk["problems"], "manifest_version": man.get("manifest_version", 1), "origin": gi or None,
+            "files": files, "grades": grades, "git_recoverable": git_ok, "archive_only": sorted(set(grades) - set(git_ok)),
+            "all_git_recoverable": bool(grades) and all(g == "durable" for g in grades.values()),
+            "local_history_only": sorted(k for k, g in grades.items() if g == "local_only")}
 
 
-def archive_release(project: Path, location: str) -> dict:
-    """보관소 삭제: 모든 원본이 Git HEAD에서 같은 SHA-256으로 복구될 때만. 아니면 지우지 않습니다(기간만으로 삭제하지 않음)."""
+APPLYING_MARK = "APPLYING.json"  # 이관 적용 중 표시(끝나면 지움). 남아 있으면 중단된 이관 → --restore로 복구
+
+
+def archive_mark_applying(location: str, info: dict) -> None:
+    atomic_write_bytes(Path(location) / APPLYING_MARK, (json.dumps({"at": _now(), "pid": os.getpid(), **info}, ensure_ascii=False, indent=2) + "\n").encode())
+
+
+def archive_clear_applying(location: str) -> None:
+    try:
+        (Path(location) / APPLYING_MARK).unlink()
+    except FileNotFoundError:
+        pass
+
+
+def interrupted_archives(project: Path, engine: str | None = None) -> list[str]:
+    """적용 도중 끝난(APPLYING 표시가 남은) 이관 보관소. 살아 있는 프로세스가 쓰는 중이면 제외합니다."""
+    out = []
+    for base in _project_bases(Path(project).resolve()):
+        root = base / "kept" / ARCHIVE_PURPOSE
+        for d in sorted(root.glob("*")) if root.is_dir() else []:
+            m = d / APPLYING_MARK
+            if not m.is_file():
+                continue
+            try:
+                info = json.loads(m.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                info = {}
+            if pid_alive(info.get("pid")) and info.get("pid") != os.getpid():
+                continue
+            if engine and info.get("engine") not in (None, engine):
+                continue
+            out.append(str(d))
+    return out
+
+
+def archive_release(project: Path, location: str, accept_local_history: bool = False, note: str = "") -> dict:
+    """보관소 삭제(fail-closed): manifest·사본 확인 → 모든 원본이 Git에서 같은 SHA-256으로 복구되고(blob을 꺼내 대조) 그 커밋이
+    원격 추적 참조에서 도달할 때만. 로컬 브랜치·태그에서만 도달하면 accept_local_history와 사용자 확인 문장(note)이 있어야 합니다.
+    detached·도달 불가·LFS·Git 밖·확인 불가는 지우지 않습니다. 적용 중(APPLYING) 표시가 있으면 지우지 않습니다(복구 근거)."""
     project = Path(project).resolve()
-    r = archive_recoverability(project, location)
-    if not r["ok"]:
-        raise TempPathError("archive_invalid", "; ".join(r["problems"][:5]))
-    if not r["all_git_recoverable"]:
-        raise TempPathError("archive_not_recoverable", "Git HEAD에서 같은 원본을 복구할 수 없는 파일이 있어 보관소를 지우지 않습니다: "
-                            + ", ".join(r["archive_only"][:10]))
     d = Path(os.path.abspath(Path(location).expanduser()))
     base = next((b for b in _project_bases(project) if _within(d, b / "kept")), None)
     if base is None:
         raise TempPathError("not_archive", f"이 프로젝트 TEMP 보관(kept/) 폴더가 아닙니다: {d}")
+    if (d / APPLYING_MARK).exists():
+        raise TempPathError("archive_in_use", "적용 중이거나 중단된 이관의 보관소입니다(복구 근거). --restore로 먼저 정리합니다.")
+    r = archive_recoverability(project, str(d))
+    if not r["ok"]:
+        raise TempPathError("archive_invalid", "; ".join(r["problems"][:5]))
+    bad = {k: g for k, g in r["grades"].items() if g not in RELEASABLE}
+    if bad or not r["grades"]:
+        raise TempPathError("archive_not_recoverable", "Git에서 같은 원본을 지속적으로 복구할 수 있는지 확인되지 않은 파일이 있어 보관소를 지우지 않습니다: "
+                            + ", ".join(f"{k}({g})" for k, g in list(bad.items())[:10]))
+    if r["local_history_only"] and not (accept_local_history and (note or "").strip()):
+        raise TempPathError("archive_local_history_only", "원본 커밋이 원격에 없습니다(로컬 브랜치·태그에서만 도달). 브랜치 삭제·reset·gc 뒤에는 복구할 수 없습니다. "
+                            "푸시한 뒤 다시 실행하거나, 위험을 확인한 사용자 문장과 함께 --accept-local-history --note로 실행합니다: "
+                            + ", ".join(r["local_history_only"][:10]))
+    if archive_recoverability(project, str(d))["grades"] != r["grades"]:  # 검사 뒤 상태가 바뀌면 중단
+        raise TempPathError("archive_changed", "확인하는 동안 Git 상태가 바뀌었습니다. 다시 실행합니다.")
     res = safe_remove(project, d, base / "kept")
-    log_cleanup(project, {"kind": "compaction_archive_release", "path": str(d), "bytes": res["bytes"], "failed": res["failed"][:20]})
+    log_cleanup(project, {"kind": "compaction_archive_release", "path": str(d), "bytes": res["bytes"], "failed": res["failed"][:20],
+                          "grades": r["grades"], "commits": sorted({x["commit"] for x in r["files"].values() if x.get("commit")}),
+                          **({"local_history_note": note.strip()} if r["local_history_only"] else {})})
     return {"ok": not res["failed"], "released": str(d), "bytes_removed": res["bytes"], "failed": res["failed"],
-            "git_recoverable": r["git_recoverable"]}
+            "git_recoverable": r["git_recoverable"], "grades": r["grades"],
+            "recovery": {k: {x: v.get(x) for x in ("grade", "commit", "blob")} for k, v in r["files"].items()}}
 
 
 def archives(project: Path) -> list[dict]:
-    """이 프로젝트의 이관 보관소 목록(복구 가능성 포함)."""
+    """이 프로젝트의 이관 보관소 목록(복구 가능성·지속성 등급·중단 표시 포함)."""
     out = []
     for base in _project_bases(Path(project).resolve()):
         for d in sorted((base / "kept" / ARCHIVE_PURPOSE).glob("*")) if (base / "kept" / ARCHIVE_PURPOSE).is_dir() else []:
@@ -633,6 +803,116 @@ def archives(project: Path) -> list[dict]:
                 r = archive_recoverability(project, str(d))
                 man = archive_read(project, str(d)).get("manifest") or {}
                 out.append({"location": str(d), "engine": man.get("engine"), "created_at": man.get("created_at"),
-                            "files": len(man.get("files") or {}), "bytes": tree_size(d), "ok": r["ok"],
-                            "all_git_recoverable": r["all_git_recoverable"], "archive_only": r["archive_only"][:10]})
+                            "manifest_version": r["manifest_version"], "files": len(man.get("files") or {}), "bytes": tree_size(d), "ok": r["ok"],
+                            "all_git_recoverable": r["all_git_recoverable"], "grades": r["grades"], "archive_only": r["archive_only"][:10],
+                            "interrupted": (d / APPLYING_MARK).is_file(), "restored": (d / "RESTORED.json").is_file()})
     return out
+
+
+# ---------------------------------------------------------------- 엔진 간 판정 스냅샷(읽기 전용) — 이관·정리 전후 비교
+ENGINE_CLI = {"product-design": ("product-design/scripts/product_design.py", ".ai-workflow/design.json"),
+              "product-build": ("product-build/scripts/product_build.py", ".ai-workflow/build.json"),
+              "product-change": ("product-change/scripts/product_change.py", ".ai-workflow/change.json")}
+
+
+def judgment_all(project: Path) -> dict:
+    """세 엔진의 judgment-snapshot(읽기 전용 명령)을 모읍니다. 상태 파일이 없는 엔진은 absent. 하나라도 만들 수 없으면
+    TempPathError(fail-closed: 이관 전이면 적용 거부, 이관 뒤면 자동 복구)."""
+    import sys
+    skills = Path(__file__).resolve().parent.parent.parent
+    out = {}
+    for eng, (script, state) in ENGINE_CLI.items():
+        if not (Path(project) / state).is_file():
+            out[eng] = {"absent": True}
+            continue
+        try:
+            p = subprocess.run([sys.executable, "-I", str(skills / script), "judgment-snapshot", "--project", str(project)],
+                               capture_output=True, text=True, timeout=3600)
+            d = json.loads(p.stdout)
+        except (OSError, subprocess.SubprocessError, ValueError) as e:
+            raise TempPathError("judgment_unavailable", f"{eng} 판정 스냅샷을 만들 수 없습니다: {type(e).__name__}")
+        if p.returncode != 0 or not isinstance(d, dict) or not d.get("ok") or not isinstance(d.get("snapshot"), dict):
+            raise TempPathError("judgment_unavailable", f"{eng} 판정 스냅샷을 만들 수 없습니다: {str(d.get('message') if isinstance(d, dict) else '')[:200]}")
+        out[eng] = d["snapshot"]
+    return out
+
+
+def judgment_diff(before, after, path: str = "", limit: int = 40) -> list[str]:
+    """두 판정 스냅샷의 차이 경로(양방향: 유효→무효·무효→유효 모두 차이). 같으면 []."""
+    out: list[str] = []
+
+    def walk(a, b, p):
+        if len(out) >= limit:
+            return
+        if isinstance(a, dict) and isinstance(b, dict):
+            for k in sorted(set(a) | set(b), key=str):
+                walk(a.get(k, "<없음>"), b.get(k, "<없음>"), f"{p}/{k}")
+        elif isinstance(a, list) and isinstance(b, list) and len(a) == len(b):
+            for i, (x, y) in enumerate(zip(a, b)):
+                walk(x, y, f"{p}[{i}]")
+        elif a != b:
+            out.append(f"{p}: {str(a)[:160]} → {str(b)[:160]}")
+    walk(before, after, path)
+    return out
+
+
+def build_scope_refs(project: Path) -> set[str]:
+    """검증이 유효한 Build 배치가 freshness에서 읽는 .ai-workflow/ 아래 경로(product_build scope-refs, 읽기 전용).
+    build.json이 없으면 빈 집합. 확인할 수 없으면 TempPathError(fail-closed: 정리·이관을 시작하지 않음)."""
+    import sys
+    if not (Path(project) / ENGINE_CLI["product-build"][1]).is_file():
+        return set()
+    script = Path(__file__).resolve().parent.parent.parent / ENGINE_CLI["product-build"][0]
+    try:
+        p = subprocess.run([sys.executable, "-I", str(script), "scope-refs", "--project", str(project)], capture_output=True, text=True, timeout=1800)
+        d = json.loads(p.stdout)
+    except (OSError, subprocess.SubprocessError, ValueError) as e:
+        raise TempPathError("scope_refs_unavailable", f"Build 검증 범위를 확인할 수 없습니다: {type(e).__name__}")
+    if p.returncode != 0 or not isinstance(d, dict) or not d.get("ok") or not isinstance(d.get("refs"), dict):
+        raise TempPathError("scope_refs_unavailable", "Build 검증 범위를 확인할 수 없습니다: " + str((d or {}).get("message") if isinstance(d, dict) else "")[:200])
+    return {f for x in d["refs"].values() for f in x.get("paths") or []}
+
+
+def guarded_apply(project: Path, engine: str, rels: list[str], note: str, meta: dict, transform) -> dict:
+    """이관 적용(세 엔진 공통 안전장치): 이관 전 세 엔진 판정 스냅샷 → 원본 보관(manifest v2) + 적용 중 표시 → transform() →
+    이관 후 판정 스냅샷. transform이 돌려준 문제나 판정 차이(양방향)가 하나라도 있으면 원본을 되돌리고, 되돌린 뒤 판정이 이관 전과 같은지
+    다시 확인합니다. 되돌리기도 실패하면 적용 중 표시를 남겨(중단된 이관) 다음 이관을 막고 --restore 안내를 돌려줍니다.
+    transform(archive) → 문제 목록(list[str]); archive = {location, manifest_sha256}(이관 기록에 남길 값). 예외도 문제로 처리합니다. 판정 스냅샷을 만들 수 없으면 적용 전이면 거부(아무것도 쓰지 않음)."""
+    before = judgment_all(project)  # 실패하면 TempPathError → 호출자가 거부
+    arc = archive_create(project, rels, f"{engine}: {note}"[:300], meta)
+    loc = arc["location"]
+    archive_mark_applying(loc, {"engine": engine, "note": note[:300], "files": list(arc["files"])})
+    archive = {"location": loc, "manifest_sha256": arc["manifest_sha256"]}
+    problems: list[str] = []
+    try:
+        problems += list(transform(archive) or [])
+        if os.environ.get("AIW_SIMULATE_COMPACT_FAIL") == "judgment_change":  # 테스트 전용: 판정 변화 감지·자동 복구 확인
+            problems.append("(시뮬레이션) 판정 변화")
+        after = judgment_all(project)
+        problems += [f"판정이 이관 전과 다릅니다 {x}" for x in judgment_diff(before, after)]
+    except KeyboardInterrupt:
+        raise
+    except SystemExit:
+        raise
+    except Exception as e:  # noqa: BLE001 — 어떤 실패든 원상 복구
+        problems.append(f"{type(e).__name__}: {e}"[:300])
+    if not problems:
+        after_sha = {rel: _sha_file(Path(project) / rel) for rel in rels}
+        atomic_write_bytes(Path(loc) / "AFTER.json", (json.dumps({"files": after_sha, "at": _now()}, indent=2) + "\n").encode())
+        archive_clear_applying(loc)
+        return {"ok": True, "archive": archive, "after": after_sha}
+    rec = {"ok": False, "rolled_back": False, "problems": problems[:40], "archive": archive}
+    try:
+        rec["restored"] = archive_restore_files(project, loc)
+        bad = [rel for rel, f in arc["files"].items() if _sha_file(Path(project) / rel) != f["sha256"]]
+        if bad:
+            raise TempPathError("restore_mismatch", "되돌린 파일 해시가 원본과 다릅니다: " + ", ".join(bad[:5]))
+        again = judgment_diff(before, judgment_all(project))
+        if again:
+            raise TempPathError("restore_judgment_mismatch", "되돌린 뒤 판정이 이관 전과 다릅니다: " + "; ".join(again[:5]))
+        rec["rolled_back"] = True
+        (Path(loc) / APPLYING_MARK).rename(Path(loc) / "ROLLED_BACK.json")
+    except Exception as e:  # noqa: BLE001
+        rec["recovery_required"] = {"error": f"{type(e).__name__}: {e}"[:300], "archive": loc,
+                                    "next": "다른 작업을 멈추고 --restore <보관소> --note \"<사용자 문장>\"로 원본을 되돌립니다(적용 중 표시가 남아 다음 이관은 거부됩니다)."}
+    return rec

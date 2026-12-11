@@ -52,8 +52,10 @@ def preconditions(project: Path) -> list[str]:
         act = sorted(k for k, v in (cst.get("packages") or {}).items() if isinstance(v, dict) and v.get("status") in ACTIVE_PKG)
         if act:
             probs.append(f"진행 중인 변경 패키지가 있습니다: {', '.join(act)}")
-    except (OSError, ValueError):
+    except FileNotFoundError:
         pass
+    except (OSError, ValueError):
+        probs.append(".ai-workflow/change.json을 읽을 수 없습니다(진행 중 패키지 여부를 확인할 수 없음)")
     lock = project / ".ai-workflow/.design.lock"
     if lock.exists():
         try:
@@ -69,6 +71,8 @@ def preconditions(project: Path) -> list[str]:
                 continue
             if isinstance(act, dict) and TP.pid_alive(act.get("pid")):
                 probs.append(f"사용 중인 TEMP 실행이 있습니다(다른 세션): {d}")
+    for loc in TP.interrupted_archives(project):
+        probs.append(f"중단된 이관이 있습니다(적용 중 표시가 남음): {loc} — 해당 엔진의 --restore로 먼저 복구합니다")
     return probs
 
 
@@ -283,35 +287,34 @@ def _compare(before: dict, after: dict) -> list[str]:
 
 
 def apply(project: Path, st: dict, p: dict, note: str) -> dict:
+    """적용(pd_temp.guarded_apply): 세 엔진 판정 스냅샷 전후 비교 + 이 엔진의 요약본 해시·재판정 확인. 하나라도 다르면 자동 원상 복구."""
     at = now()
-    before = _snapshot(project, st)
     state_sha_before = sha256_file(project / STATE_REL)
     rels = [STATE_REL] + [r["report"] for r in p["reports"]]
-    arc = TP.archive_create(project, rels, f"artifact-compact: {note}"[:300], {"engine": "product-design", "state_sha256_before": state_sha_before})
-    archive = {"location": arc["location"], "manifest_sha256": arc["manifest_sha256"]}
-    items = st["changes"]["items"] if st.get("changes") else {}
-    for r in p["reports"]:
-        items[r["cr"]].setdefault("evidence_compaction", {})[r["run_id"]] = {
-            "format": SCR.REPORT_V2, "original_sha256": r["original_sha256"], "original_bytes": r["original_bytes"],
-            "compact_sha256": r["compact_sha256"], "compact_bytes": r["compact_bytes"], "results": r["results"],
-            "results_digest": r["results_digest"], "at": at, "note": note, "archive": archive}
-    n_ex = compact_explore(st)
-    vers = compact_verifications(st, at, note)
-    for cid in vers:
-        items[cid]["state_compaction"]["verification"]["archive"] = archive
-    rec = {"format": COMPACTION_FORMAT, "event": "compacted", "at": at, "note": note, "state_sha256_before": state_sha_before,
-           "archive": archive, "reports": [f"{r['cr']}/{r['run_id']}" for r in p["reports"]], "explore_results": n_ex, "verification_results": vers}
-    st.setdefault("state_compaction", []).append(rec)
-    add_history(st, "design", "state_compacted", None, f"리포트 {len(p['reports'])}개·탐색 결과 {n_ex}개·검증 기록 {len(vers)}개 경량화: {note[:120]}")
-    problems = []
-    try:
-        save_state(project, st)  # 기록 먼저(멈추면 다음 실행이 같은 요약본을 다시 씀)
+    holder = {}
+
+    def do(archive: dict) -> list[str]:
+        cur = load_state(project)
+        before = _snapshot(project, cur)
+        items = cur["changes"]["items"] if cur.get("changes") else {}
+        for r in p["reports"]:
+            items[r["cr"]].setdefault("evidence_compaction", {})[r["run_id"]] = {
+                "format": SCR.REPORT_V2, "original_sha256": r["original_sha256"], "original_bytes": r["original_bytes"],
+                "compact_sha256": r["compact_sha256"], "compact_bytes": r["compact_bytes"], "results": r["results"],
+                "results_digest": r["results_digest"], "at": at, "note": note, "archive": archive}
+        n_ex = compact_explore(cur)
+        vers = compact_verifications(cur, at, note)
+        for cid in vers:
+            items[cid]["state_compaction"]["verification"]["archive"] = archive
+        rec = {"format": COMPACTION_FORMAT, "event": "compacted", "at": at, "note": note, "state_sha256_before": state_sha_before,
+               "archive": archive, "reports": [f"{r['cr']}/{r['run_id']}" for r in p["reports"]], "explore_results": n_ex, "verification_results": vers}
+        cur.setdefault("state_compaction", []).append(rec)
+        add_history(cur, "design", "state_compacted", None, f"리포트 {len(p['reports'])}개·탐색 결과 {n_ex}개·검증 기록 {len(vers)}개 경량화: {note[:120]}")
+        save_state(project, cur)
         _simulate("after_save")
         for r in p["reports"]:
             TP.atomic_write_bytes(project / r["report"], r["_s"]["data"])
-        st2 = load_state(project)
-        after = _snapshot(project, st2)
-        problems = _compare(before, after)
+        problems = _compare(before, _snapshot(project, load_state(project)))
         for r in p["reports"]:
             f = project / r["report"]
             if sha256_file(f) != r["compact_sha256"]:
@@ -319,17 +322,16 @@ def apply(project: Path, st: dict, p: dict, note: str) -> dict:
             rdir = f.parent
             if SCR.parse(f, r["run_id"], rdir, json.loads((rdir / MS.SPEC_NAME).read_text(encoding="utf-8")), {}) != r["_s"]["parsed"]:
                 problems.append(f"{r['report']}: 요약본 판정이 원시 판정과 다릅니다")
-    except SystemExit:
-        raise
-    except Exception as e:  # noqa: BLE001 — 어떤 실패든 원상 복구
-        problems.append(f"{type(e).__name__}: {e}"[:300])
-    if problems:
-        restored = TP.archive_restore_files(project, arc["location"])
-        return {"ok": False, "rolled_back": True, "restored": restored, "problems": problems, "archive": archive}
-    after_sha = {rel: sha256_file(project / rel) for rel in rels}
-    TP.atomic_write_bytes(Path(arc["location"]) / "AFTER.json", (json.dumps({"files": after_sha, "at": now()}, indent=2) + "\n").encode())
-    return {"ok": True, "archive": archive, "after": after_sha, "explore_results": n_ex, "verification_results": vers,
-            "reports": rec["reports"]}
+        holder.update(n_ex=n_ex, vers=vers, reports=rec["reports"])
+        return problems
+    try:
+        r = TP.guarded_apply(project, "product-design", rels, note, {"engine": "product-design", "state_sha256_before": state_sha_before}, do)
+    except TP.TempPathError as e:
+        block(e.code, e.message)
+    if not r["ok"]:
+        return r
+    return {"ok": True, "archive": r["archive"], "after": r["after"], "explore_results": holder.get("n_ex"),
+            "verification_results": holder.get("vers"), "reports": holder.get("reports")}
 
 
 def restore(project: Path, location: str, note: str) -> dict:
@@ -338,21 +340,24 @@ def restore(project: Path, location: str, note: str) -> dict:
         block("archive_invalid", "보관소를 확인할 수 없습니다.", problems=chk["problems"])
     if (chk["manifest"] or {}).get("engine") != "product-design":
         block("archive_engine_mismatch", "/product-design 이관 보관소가 아닙니다.")
-    try:
-        after = json.loads((Path(location) / "AFTER.json").read_text(encoding="utf-8"))["files"]
-    except (OSError, ValueError, KeyError):
-        block("archive_incomplete", "이관 완료 기록(AFTER.json)이 없습니다(이관이 끝나지 않았거나 이미 복구됨).")
-    changed = [rel for rel, h in after.items() if not (project / rel).is_file() or sha256_file(project / rel) != h]
-    if changed:
-        block("changed_since_compaction", "이관 뒤 파일이 바뀌어 되돌리면 이후 변경이 사라집니다. 되돌리지 않습니다.", files=changed[:20])
+    interrupted = (Path(location) / TP.APPLYING_MARK).is_file()
+    if not interrupted:
+        try:
+            after = json.loads((Path(location) / "AFTER.json").read_text(encoding="utf-8"))["files"]
+        except (OSError, ValueError, KeyError):
+            block("archive_incomplete", "이관 완료 기록(AFTER.json)이 없습니다(이관이 끝나지 않았거나 이미 복구됨).")
+        changed = [rel for rel, h in after.items() if not (project / rel).is_file() or sha256_file(project / rel) != h]
+        if changed:
+            block("changed_since_compaction", "이관 뒤 파일이 바뀌어 되돌리면 이후 변경이 사라집니다. 되돌리지 않습니다.", files=changed[:20])
     restored = TP.archive_restore_files(project, location)
     st = load_state(project)
-    st.setdefault("state_compaction", []).append({"format": COMPACTION_FORMAT, "event": "restored", "at": now(), "note": note,
+    st.setdefault("state_compaction", []).append({"format": COMPACTION_FORMAT, "event": "restored", "at": now(), "note": note, "interrupted": interrupted,
                                                    "archive": {"location": location, "manifest_sha256": chk["manifest_sha256"]}})
-    add_history(st, "design", "state_compaction_restored", None, f"이관 이전 원본으로 복구: {location}")
+    add_history(st, "design", "state_compaction_restored", None, f"이관 이전 원본으로 복구{'(중단된 이관)' if interrupted else ''}: {location}")
     save_state(project, st)
-    (Path(location) / "AFTER.json").rename(Path(location) / "RESTORED.json")
-    return {"ok": True, "restored": restored}
+    src = Path(location) / (TP.APPLYING_MARK if interrupted else "AFTER.json")
+    src.rename(Path(location) / "RESTORED.json")
+    return {"ok": True, "restored": restored, "interrupted": interrupted}
 
 
 def cmd_artifact_compact(a) -> None:
@@ -362,7 +367,7 @@ def cmd_artifact_compact(a) -> None:
         block("not_started", f"{STATE_REL}이 없습니다.")
     if getattr(a, "release_archive", None):
         try:
-            emit(TP.archive_release(project, a.release_archive))
+            emit(TP.archive_release(project, a.release_archive, bool(getattr(a, "accept_local_history", False)), a.note or ""))
         except TP.TempPathError as e:
             block(e.code, e.message)
     if getattr(a, "restore", None):
@@ -371,21 +376,33 @@ def cmd_artifact_compact(a) -> None:
         emit(restore(project, a.restore, a.note.strip()))
     pre = preconditions(project)
     p = plan(project, st)
-    dirty = [rel for rel in [STATE_REL] + [r["report"] for r in p["reports"]] if index_differs(project, rel)]
-    out = {"ok": True, "applied": False, "engine": "product-design", **_public(p), "preconditions": pre,
-           "unstaged_changes": dirty, "archives": TP.archives(project)}
+    rels = [STATE_REL] + [r["report"] for r in p["reports"]]
+    dirty = [rel for rel in rels if index_differs(project, rel)]
     nothing = not (p["reports"] or p["explore_results"] or p["verification_results"])
+    pred = []
+    if not nothing:  # 다른 엔진 판정 예측: 쓸 파일이 Build 검증 범위(freshness 입력)에 있으면 그 검증이 무효가 됨
+        try:
+            refs = TP.build_scope_refs(project)
+            pred = [f"{rel}: Build 검증 범위가 읽는 파일입니다(이관하면 그 배치 검증이 무효가 됨 — 먼저 /product-build state-compact로 범위를 고정)"
+                    for rel in rels if rel in refs]
+        except TP.TempPathError as e:
+            pred = [f"Build 검증 범위를 확인할 수 없습니다(fail-closed): {e.message}"]
+    out = {"ok": True, "applied": False, "engine": "product-design", **_public(p), "preconditions": pre,
+           "predicted_judgment_changes": pred, "unstaged_changes": dirty, "archives": TP.archives(project)}
     if not a.apply:
         out["next"] = ("이관할 항목이 없습니다." if nothing else
+                       "판정 변화가 예측되어 적용할 수 없습니다(predicted_judgment_changes)." if pred else
                        "계획(대상·예상 절감)을 사용자에게 보여 주고 승인 문장을 받아 artifact-compact --apply --note \"<사용자 문장>\"")
         emit(out)
     if not (a.note or "").strip():
         block("note_required", "이관 적용에는 사용자 승인 문장(--note)이 필요합니다.")
     if pre:
         block("compaction_preconditions", "지금은 이관할 수 없습니다.", problems=pre)
-    if dirty and not getattr(a, "accept_unstaged", False):
-        block("unstaged_changes", "작업 트리 파일이 스테이징본과 다릅니다. 확인 후 --accept-unstaged로 다시 실행합니다.", files=dirty)
+    if pred:
+        block("judgment_change_predicted", "이관하면 판정이 달라지는 것으로 예측되어 적용하지 않습니다(아무것도 쓰지 않음).", changes=pred)
     if nothing:
         emit(out | {"next": "이관할 항목이 없습니다(반복 실행 안전)."})
+    if dirty and not getattr(a, "accept_unstaged", False):
+        block("unstaged_changes", "작업 트리 파일이 스테이징본과 다릅니다. 확인 후 --accept-unstaged로 다시 실행합니다.", files=dirty)
     r = apply(project, st, p, a.note.strip())
     emit(out | {"applied": r["ok"], "result": r}, 0 if r["ok"] else 2)
