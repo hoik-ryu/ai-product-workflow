@@ -64,6 +64,7 @@ import pd_quality as QL  # noqa: E402  (EX5.1 시각 품질 평가 계약)
 import pd_render as RDR  # noqa: E402  (EX7 렌더러 공통 계약·Figma 선택 연동)
 import pd_reference as RF  # noqa: E402  (레퍼런스 기반 탐색 EX3: §2.12)
 import pd_temp as TP  # noqa: E402  (TEMP 산출물 저장소 밖 실행 폴더: docs/policies/artifact-retention.md)
+import pd_compact as CP  # noqa: E402  (기록 경량화 공식 이관: docs/policies/artifact-retention.md v3 §6)
 import pd_change as CH  # noqa: E402  (변경 요청·승인 패치 M1: reference/change-request.md)
 
 
@@ -129,6 +130,9 @@ def cmd_check(a) -> None:
             out["pending_errors"] = pr["errors"]
         if pr["pending"]:
             out["next"] = f"답변 대기 중인 라운드 {pr['pending']['round']}의 질문을 기록된 그대로 다시 보여 주고 답을 기다립니다(새로 만들지 않음)."
+    ig = CH_SCREENS().evidence_integrity(project, st)
+    if ig["violations"] or ig["warnings"]:  # 경고만(차단은 진행 중 CR의 change submit·approve와 /product-change submit-final·approve-final)
+        out["evidence_integrity"] = {k: ig[k] for k in ("ok", "checked", "violations", "warnings")}
     adhoc = adhoc_artifact_dirs(project)
     if adhoc:  # 경고만(차단 아님): 엔진 밖 캡처 폴더는 TEMP 경로(temp-dir)로 옮겨 씁니다
         out["artifact_warnings"] = {"code": "adhoc_artifact_dirs", "dirs": adhoc,
@@ -139,6 +143,11 @@ def cmd_check(a) -> None:
         out.update(error="state_mismatch", message="상태 파일과 실제 파일이 다릅니다. 자동으로 고치거나 다시 승인하지 않습니다.")
         emit(out, 2)
     emit(out)
+
+
+def CH_SCREENS():
+    import pd_screens as SCR
+    return SCR
 
 
 ADHOC_DIR_NAMES = ("experiments", "screenshots", "screenshot", "captures", "capture", "review", "reviews", "tmp", "temp", "debug", "shots")
@@ -1012,10 +1021,14 @@ def main() -> None:
     s.add_argument("--reason", default=""); s.add_argument("--accept", action="store_true"); s.add_argument("--confirm", action="store_true")
     s.add_argument("--timeout", type=int, default=600); s.add_argument("--simulate-failure", action="store_true", help=argparse.SUPPRESS)
     s.add_argument("--screen-waiver", default="", help="측정 환경이 없을 때만: 사용자 면제 문장(검증 완료가 아니라 waived로 기록)")
+    s.add_argument("--keep-raw-report", default="", help="verify: 원시 측정 리포트를 실행이 대체될 때까지 보존(사용자 요청 사유). 기본은 판정·해시 기록 후 삭제")
     s = add("temp-dir", cmd_temp_dir)
     s.add_argument("--purpose"); s.add_argument("--keep", action="store_true"); s.add_argument("--note", default="")
     s.add_argument("--location", choices=("auto", "outside", "repo"), default="auto"); s.add_argument("--mark-keep")
     s = add("artifact-clean", cmd_artifact_clean); s.add_argument("--apply", action="store_true"); s.add_argument("--id")
+    s = add("artifact-compact", CP.cmd_artifact_compact)
+    s.add_argument("--apply", action="store_true"); s.add_argument("--note", default=""); s.add_argument("--restore")
+    s.add_argument("--release-archive"); s.add_argument("--accept-unstaged", action="store_true")
     s = add("temp-clean", cmd_temp_clean)
     s.add_argument("--apply", action="store_true"); s.add_argument("--days", type=int); s.add_argument("--release")
     a = ap.parse_args()

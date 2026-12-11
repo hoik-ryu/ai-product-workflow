@@ -65,6 +65,10 @@ PLAN_FILES = ("docs/build/implementation-plan.json", "docs/build/00-implementati
 ACTIVE = ("draft", "awaiting_contract_approval", "executing", "escalated", "awaiting_final_approval", "finalizing")
 RISKY_PATTERNS = ("**/migrations/**", "**/alembic/versions/**", "**/*.sql", "**/prisma/migrations/**", "**/db/migrate/**")
 ALWAYS_ALLOWED = (".ai-workflow/*", ".ai-workflow/**", "docs/changes/*")
+SCHEMA_V1, SCHEMA_V2 = "product-change/v1", "product-change/v2"  # v2: 영향 그래프(items·direct·indirect)를 무손실 정규화(graph)로 저장
+IMPACT_GRAPH = "impact-graph/v1"
+GRAPH_KEYS = ("items", "direct", "indirect")
+ITEM_FIELDS = ("node", "loc", "kind", "stage", "level", "path", "why")
 CONTRACT_KEYS = ("purpose", "policy", "ids", "keep", "design", "build", "files", "db_api", "tests", "risky_ops", "verification")
 
 
@@ -135,7 +139,118 @@ def load(project: Path) -> dict:
     except (ValueError, UnicodeDecodeError) as e:
         raise Blocked("state_unreadable", f"{STATE_REL}을 읽을 수 없습니다: {e}" + (" 병합 충돌 표시가 있습니다." if b"<<<<<<<" in raw else ""))
     _LOADED[id(st)] = sha256_bytes(raw)
+    return expand_state(st)
+
+
+# ---------------------------------------------------------------- 영향 그래프 정규화(M5): 노드·위치·경로·근거를 모두 보존(무손실)
+def _graph_sha(imp: dict) -> str:
+    return digest({k: imp.get(k) for k in GRAPH_KEYS})
+
+
+def compact_impact(imp):
+    """영향 기록의 items·direct·indirect → graph(문자열 사전 + 열 배열). 아무것도 버리지 않으며, 다시 펼친 결과가 원래와 같을 때만 바꿉니다.
+    승인 당시 근거(path·why·loc)를 재계산 결과로 대신하지 않기 위해 요약(digest)만 남기는 방식은 쓰지 않습니다."""
+    if not isinstance(imp, dict) or "graph" in imp or not isinstance(imp.get("items"), list):
+        return imp
+    idx: dict[str, int] = {}
+    tab: list[str] = []
+
+    def s(x):
+        if not isinstance(x, str):
+            raise TypeError
+        if x not in idx:
+            idx[x] = len(tab)
+            tab.append(x)
+        return idx[x]
+    try:
+        rows = []
+        for it in imp["items"]:
+            if not isinstance(it, dict) or set(it) != set(ITEM_FIELDS) or not isinstance(it["path"], list):
+                raise TypeError
+            rows.append([s(it[k]) if it[k] is not None else None for k in ITEM_FIELDS[:5]] + [[s(x) for x in it["path"]], s(it["why"])])
+        lists = {k: [s(x) for x in imp[k]] for k in ("direct", "indirect") if isinstance(imp.get(k), list)}
+    except (TypeError, KeyError):
+        return imp  # 예상 밖 모양: 그대로 둠
+    g = {"format": IMPACT_GRAPH, "fields": list(ITEM_FIELDS), "strings": tab, "items": rows, **lists, "sha256": _graph_sha(imp)}
+    out = {k: v for k, v in imp.items() if k not in GRAPH_KEYS} | {"graph": g}
+    return out if expand_impact(out) == imp else imp
+
+
+def expand_impact(imp):
+    if not isinstance(imp, dict) or not isinstance(imp.get("graph"), dict) or imp["graph"].get("format") != IMPACT_GRAPH:
+        return imp
+    g, tab = imp["graph"], imp["graph"]["strings"]
+    t = lambda i: tab[i] if i is not None else None  # noqa: E731
+    out = {k: v for k, v in imp.items() if k != "graph"}
+    out["items"] = [dict(zip(ITEM_FIELDS, [t(r[0]), t(r[1]), t(r[2]), t(r[3]), t(r[4]), [tab[i] for i in r[5]], t(r[6])])) for r in g["items"]]
+    for k in ("direct", "indirect"):
+        if k in g:
+            out[k] = [tab[i] for i in g[k]]
+    return out
+
+
+def impact_graph_ok(imp) -> bool | None:
+    """정규화된 영향 기록이 저장 당시 내용 그대로인지(펼친 결과의 해시 = 기록된 sha256). 정규화되지 않은 기록이면 None."""
+    raw = imp.get("_graph_sha256") if isinstance(imp, dict) else None
+    return None if raw is None else _graph_sha(imp) == raw
+
+
+def _impacts(pk: dict):
+    yield pk, "impact"
+    for k in list((pk.get("impact_archive") or {})):
+        yield pk["impact_archive"], k
+
+
+def expand_state(st: dict) -> dict:
+    for pk in (st.get("packages") or {}).values():
+        if isinstance(pk, dict):
+            for holder, k in _impacts(pk):
+                v = holder.get(k)
+                if isinstance(v, dict) and isinstance(v.get("graph"), dict):
+                    e = expand_impact(v)
+                    e["_graph_sha256"] = v["graph"].get("sha256")  # 메모리에서만(저장 때 빠짐): 무결성 확인용
+                    holder[k] = e
     return st
+
+
+def compact_state(st: dict) -> dict:
+    """저장용 사본: v2 상태면 영향 그래프를 정규화합니다(v1 = 이전 형식 그대로, 공식 이관 state-compact로만 v2가 됨)."""
+    out = copy.deepcopy(st)
+    for pk in (out.get("packages") or {}).values():
+        if isinstance(pk, dict):
+            for holder, k in _impacts(pk):
+                v = holder.get(k)
+                if isinstance(v, dict):
+                    v.pop("_graph_sha256", None)
+                    if out.get("schema") == SCHEMA_V2:
+                        holder[k] = compact_impact(v)
+    return out
+
+
+def replace_impact(pk: dict, new: dict) -> None:
+    """영향 분석을 다시 계산해 바꿀 때: 계약 승인이 가리키던 이전 영향 기록(승인 당시 근거)은 impact_archive[digest]에 그대로 보관합니다.
+    재계산 결과가 승인 당시 결과를 대신하지 않도록(같은 digest면 보관할 필요 없음)."""
+    old = pk.get("impact")
+    if isinstance(old, dict) and old.get("digest") and old["digest"] != (new or {}).get("digest"):
+        approved = {x.get("impact_digest") for x in pk.get("contract_approvals") or []}
+        if old["digest"] in approved and old["digest"] not in (pk.get("impact_archive") or {}):
+            pk.setdefault("impact_archive", {})[old["digest"]] = dict(old, archived_at=now(), archived_reason="contract_approval_basis")
+    pk["impact"] = new
+
+
+def impact_basis(pk: dict) -> dict:
+    """현재 영향 기록과 마지막 계약 승인 당시 영향 기록의 관계(표시용): 같음 / 다름(승인 당시 기록 보관 여부)."""
+    appr = (pk.get("contract_approvals") or [None])[-1] or {}
+    cur = (pk.get("impact") or {}).get("digest")
+    ad = appr.get("impact_digest")
+    out = {"current_digest": cur, "approved_digest": ad, "same_as_approved": ad is not None and ad == cur}
+    if ad and ad != cur:
+        out["approved_record"] = "impact_archive" if ad in (pk.get("impact_archive") or {}) else "not_archived(이 엔진 이전 기록: 승인 기록의 impact_digest·impact_scope만 있음)"
+        out["note"] = "현재 영향 기록은 승인 이후 다시 계산한 결과입니다. 승인 근거는 승인 당시 기록(impact_archive)과 승인 기록의 impact_scope입니다."
+    ok = [impact_graph_ok(v) for _, v in [(None, pk.get("impact"))] + [(None, x) for x in (pk.get("impact_archive") or {}).values()]]
+    if any(x is False for x in ok):
+        out["graph_integrity"] = "mismatch(저장된 영향 그래프가 기록된 sha256과 다릅니다 — 수정 의심)"
+    return out
 
 
 def save(project: Path, st: dict) -> None:
@@ -162,7 +277,7 @@ def save(project: Path, st: dict) -> None:
         if seen is None and cur is not None and id(st) not in _LOADED:
             raise Blocked("state_conflict", f"{STATE_REL}이 이미 있습니다(읽지 않고 쓰려 함).")
         st["updated_at"] = now()
-        data = (json.dumps(st, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+        data = (json.dumps(compact_state(st), ensure_ascii=False, indent=2) + "\n").encode("utf-8")
         fd, tmp = tempfile.mkstemp(dir=p.parent, prefix=".change.", suffix=".tmp")
         with os.fdopen(fd, "wb") as f:
             f.write(data)
@@ -876,7 +991,7 @@ def cmd_enable(project: Path, a) -> None:
             hint = ("기획 문서가 승인본과 달라 디자인 쪽 기능을 켤 수 없습니다. 기획 수정 전에 켜거나, 수정본을 /product-start로 제출(awaiting_approval)한 뒤 "
                     "디자인을 쓰지 않는 패키지로 진행하세요. 기획 문서는 건드리지 않았습니다.") if o.get("error") == "planning_not_approved" else None
             raise Blocked("design_enable_failed", "디자인 변경 요청 기능을 켜지 못했습니다(아무것도 쓰지 않음).", design=o, hint=hint)
-    st = {"schema": "product-change/v1", "enabled": True, "enabled_at": now(), "statement": a.note.strip(), "seq": 0, "packages": {}}
+    st = {"schema": SCHEMA_V2, "enabled": True, "enabled_at": now(), "statement": a.note.strip(), "seq": 0, "packages": {}}
     _LOADED[id(st)] = None
     save(project, st)
     emit({"ok": True, "status": "enabled", "plan": plan})
@@ -1003,13 +1118,15 @@ def cmd_amend(project: Path, a) -> None:
                "user_scope": last.get("user_scope") or user_scope_of(old_c), "at": now()}
         rec["digest"] = digest({k: v for k, v in rec.items() if k not in ("statement", "at")})
         pk["contract_approvals"].append(rec)
-        pk.update(impact=imp, gaps=gaps, status="executing")
+        replace_impact(pk, imp)
+        pk.update(gaps=gaps, status="executing")
         log(pk, "contract_approval_carried", revision=rev, digest=rec["digest"][:12], changes=cls["technical"][:20])
         save(project, st)
         emit({"ok": True, "id": pk["id"], "status": "executing", "revision": rev, "approval_carried": True, "technical_changes": cls["technical"],
               "scale": scale_assessment(project, c, imp), "execution_plan": execution_plan(project, c, imp),
               "gaps": gaps, "next": "기술적 개정(승인된 의도·위험·검증 기준 불변)이라 이전 계약 승인을 승계했습니다. 사용자 재승인 없이 계속 진행합니다."})
-    pk.update(impact=imp, gaps=gaps, status="awaiting_contract_approval")  # 실질적으로 바뀐 계약은 이전 승인을 재사용하지 않음
+    replace_impact(pk, imp)
+    pk.update(gaps=gaps, status="awaiting_contract_approval")  # 실질적으로 바뀐 계약은 이전 승인을 재사용하지 않음
     save(project, st)
     emit({"ok": True, "id": pk["id"], "status": pk["status"], "revision": rev, "gaps": gaps, "approvable": not any(gaps.values()),
           "substantive_changes": cls["substantive"], "technical_changes": cls["technical"], "impact_widened": widened,
@@ -1122,7 +1239,8 @@ def cmd_snapshot_planning(project: Path, a) -> None:
         pk["impact_expanded"] = {"at": now(), **expanded}
         log(pk, "impact_expanded", **{k: v[:50] for k, v in expanded.items()})
     pk["planning"]["proposal"] = {"revision": rev, "hashes": cur, "mode": base["mode"], "at": now()}
-    pk["planning_diff"], pk["impact"] = pdiff, imp
+    pk["planning_diff"] = pdiff
+    replace_impact(pk, imp)
     log(pk, "planning_snapshot", revision=rev)
     save(project, st)
     emit({"ok": True, "id": pk["id"], "planning_proposal": pk["planning"]["proposal"], "diff": pdiff,
@@ -1311,6 +1429,17 @@ def design_cr_diff_digest(project: Path, cr: dict) -> str | None:
         return None
 
 
+def design_evidence_problems(project: Path, cr: dict) -> list[str]:
+    """패키지 디자인 변경의 화면 검증 증거 무결성(/product-design evidence_integrity 재사용, 읽기 전용): 기록된 report·spec 해시 = 지금 파일."""
+    try:
+        import pd_screens as SCR  # noqa: PLC0415
+        dst = json.loads((project / ".ai-workflow/design.json").read_text(encoding="utf-8"))
+        ig = SCR.evidence_integrity(project, dst, [cr["id"]])
+    except Exception as e:  # noqa: BLE001
+        return [f"[evidence_integrity] {cr['id']}: 화면 검증 증거를 확인하지 못했습니다({type(e).__name__}: {e})"[:300]]
+    return [f"[evidence_integrity] {v} — 증거를 복원하거나 change verify → change submit을 다시 합니다" for v in ig["violations"]]
+
+
 def product_screen_verification(project: Path, pk: dict, targets: list[str], b: dict) -> tuple[dict, list[str]]:
     """Direct 경로의 제품 화면 실측(기존 Build UI 검증·브라우저 증거 재사용, 읽기 전용).
     화면(SCR-001)·상태(SCR-001-ST2)마다: 이 패키지 기준으로 검증된(verification.package) 배치의 UI 검증 기록에서
@@ -1380,6 +1509,8 @@ def final_bundle(project: Path, pk: dict) -> dict:
             if cur_d is not None and cur_d != (cr.get("submitted") or {}).get("diff_digest"):
                 # 제출 뒤 디자인 파일이 바뀌면(예: 프리뷰 파일 이동) finalize가 changed_since_submit으로 멈춤 → 최종 승인 전에 미리 막음
                 problems.append(f"디자인 변경({cr['id']})을 제출한 뒤 디자인 파일이 바뀌었습니다. change verify → change submit을 다시 합니다")
+        if not design_finalized:
+            problems += design_evidence_problems(project, cr)
         design = {"cr": cr["id"], "cr_uid": cr["uid"], "submitted_digest": (cr.get("submitted") or {}).get("digest"),
                   "verification_digest": digest(cr.get("verification")) if cr.get("verification") else None,
                   "screen_verification": ((cr.get("verification") or {}).get("screen_verification") or {}).get("status")}
@@ -1795,7 +1926,7 @@ def cmd_status(project: Path, a) -> None:
     cleanup_package_backups(project, st)  # 끝난 패키지의 보관 기한 지난 보관본(상태 파일은 쓰지 않음)
     if a.id:
         pk = get_pkg(st, a.id)
-        emit({"ok": True, "package": pk})
+        emit({"ok": True, "package": {k: v for k, v in pk.items()}, "impact_basis": impact_basis(pk)})
     emit({"ok": True, "enabled": bool(st.get("enabled")), "packages": {k: {"status": v["status"], "purpose": v["contract"]["scope"].get("purpose")}
                                                                        for k, v in (st.get("packages") or {}).items()}})
 
@@ -1850,18 +1981,160 @@ def cmd_gate(project: Path, a) -> None:
     emit({"ok": True, "message": "진행 중인 변경 패키지가 없습니다.", **({"deferred": dfr, "deploy_note": "미실행·유예 검증이 있습니다(통과 아님)"} if dfr else {})})
 
 
+# ---------------------------------------------------------------- 상태 경량화 공식 이관(state-compact, M6)
+def _compaction_preconditions(project: Path, st: dict) -> list[str]:
+    import pd_temp as TP  # noqa: PLC0415
+    probs = []
+    act = sorted(k for k, v in (st.get("packages") or {}).items() if isinstance(v, dict) and v.get("status") in ACTIVE)
+    if act:
+        probs.append(f"진행 중인 변경 패키지가 있습니다: {', '.join(act)}")
+    if (project / ".ai-workflow/build/lock.json").exists():
+        probs.append("/product-build 잠금(.ai-workflow/build/lock.json)이 있습니다(작업 중)")
+    for base in TP._project_bases(project):
+        for d in (base / "runs").glob("*/*") if (base / "runs").is_dir() else []:
+            try:
+                x = json.loads((d / TP.ACTIVE_META).read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            if isinstance(x, dict) and TP.pid_alive(x.get("pid")):
+                probs.append(f"사용 중인 TEMP 실행이 있습니다(다른 세션): {d}")
+    return probs
+
+
+def _verdict_view(st: dict) -> str:
+    """이관 전후가 같아야 하는 내용: 펼친 상태 전체(이관 이력·갱신 시각 제외). 영향 그래프는 무손실이므로 모두 같아야 합니다."""
+    view = copy.deepcopy({k: v for k, v in st.items() if k not in ("migrations", "updated_at", "schema")})
+    for pk in (view.get("packages") or {}).values():
+        if isinstance(pk, dict):
+            for h, k in _impacts(pk):
+                if isinstance(h.get(k), dict):
+                    h[k].pop("_graph_sha256", None)  # 읽을 때 메모리에만 붙는 무결성 표시
+    return digest(view)
+
+
+def _index_differs(project: Path, rel: str) -> bool:
+    p = subprocess.run(["git", "-C", str(project), "show", f":{rel}"], capture_output=True)
+    return p.returncode == 0 and ((project / rel).is_file() is False or sha256_bytes(p.stdout) != sha256_file(project / rel))
+
+
+def cmd_state_compact(project: Path, a) -> None:
+    """change.json 경량화 공식 이관(기본 dry-run): schema v1 → v2(영향 그래프 무손실 정규화). --all: 세 엔진의 dry-run을 함께 보여 줍니다."""
+    import pd_temp as TP  # noqa: PLC0415
+    if getattr(a, "all", False):
+        if a.apply or a.restore:
+            raise Blocked("invalid_arguments", "--all은 계획(dry-run)만 모아 보여 줍니다. 적용은 엔진별 명령으로 각각 승인 후 실행합니다.")
+        out = {"ok": True, "applied": False, "engines": {}}
+        for name, script, args in (("product-design", PD, ["artifact-compact"]), ("product-build", PB, ["state-compact"])):
+            if name == "product-design" and not (project / ".ai-workflow/design.json").is_file() or \
+                    name == "product-build" and not (project / ".ai-workflow/build.json").is_file():
+                continue
+            code, r = run(script, *args, "--project", project)
+            out["engines"][name] = r
+        if (project / STATE_REL).is_file():
+            code, r = run(Path(__file__), "state-compact", "--project", project)
+            out["engines"]["product-change"] = r
+        out["saving_bytes"] = sum(int(v.get("saving_bytes") or 0) for v in out["engines"].values())
+        out["preconditions"] = sorted({x for v in out["engines"].values() for x in v.get("preconditions") or []})
+        emit(out)
+    st = load(project)
+    if not st:
+        raise Blocked("not_enabled", f"{STATE_REL}이 없습니다.")
+    if getattr(a, "release_archive", None):
+        try:
+            emit(TP.archive_release(project, a.release_archive))
+        except TP.TempPathError as e:
+            raise Blocked(e.code, e.message)
+    if a.restore:
+        if not (a.note or "").strip():
+            raise Blocked("note_required", "복구에는 사용자 확인 문장(--note)이 필요합니다.")
+        chk = TP.archive_read(project, a.restore)
+        if not chk["ok"] or (chk["manifest"] or {}).get("engine") != "product-change":
+            raise Blocked("archive_invalid", "/product-change 이관 보관소를 확인할 수 없습니다.", problems=chk["problems"])
+        try:
+            after = json.loads((Path(a.restore) / "AFTER.json").read_text(encoding="utf-8"))["files"]
+        except (OSError, ValueError, KeyError):
+            raise Blocked("archive_incomplete", "이관 완료 기록(AFTER.json)이 없습니다(이관이 끝나지 않았거나 이미 복구됨).")
+        if any(not (project / r).is_file() or sha256_file(project / r) != h for r, h in after.items()):
+            raise Blocked("changed_since_compaction", "이관 뒤 파일이 바뀌어 되돌리면 이후 변경이 사라집니다. 되돌리지 않습니다.")
+        restored = TP.archive_restore_files(project, a.restore)
+        st = load(project)
+        st.setdefault("migrations", []).append({"event": "restored", "at": now(), "note": a.note.strip(),
+                                                "archive": {"location": a.restore, "manifest_sha256": chk["manifest_sha256"]}})
+        save(project, st)
+        (Path(a.restore) / "AFTER.json").rename(Path(a.restore) / "RESTORED.json")
+        emit({"ok": True, "restored": restored})
+    pre = _compaction_preconditions(project, st)
+    before_bytes = (project / STATE_REL).stat().st_size
+    sim = dict(st, schema=SCHEMA_V2)
+    after_est = len((json.dumps(compact_state(sim), ensure_ascii=False, indent=2) + "\n").encode())
+    change = st.get("schema") != SCHEMA_V2
+    graphs = sum(1 for pk in (st.get("packages") or {}).values() if isinstance(pk, dict) for h, k in _impacts(pk)
+                 if isinstance(h.get(k), dict) and isinstance(h[k].get("items"), list))
+    dirty = [STATE_REL] if _index_differs(project, STATE_REL) else []
+    out = {"ok": True, "applied": False, "engine": "product-change", "schema": {"from": st.get("schema"), "to": SCHEMA_V2, "change": change},
+           "impact_graphs": graphs, "state_bytes": {"before": before_bytes, "after_estimate": after_est},
+           "saving_bytes": before_bytes - after_est if change else 0, "preconditions": pre, "unstaged_changes": dirty,
+           "archives": TP.archives(project)}
+    if not a.apply:
+        out["next"] = ("이관할 항목이 없습니다." if not change else
+                       "계획(대상·예상 절감)을 사용자에게 보여 주고 승인 문장을 받아 state-compact --apply --note \"<사용자 문장>\"")
+        emit(out)
+    if not (a.note or "").strip():
+        raise Blocked("note_required", "이관 적용에는 사용자 승인 문장(--note)이 필요합니다.")
+    if pre:
+        raise Blocked("compaction_preconditions", "지금은 이관할 수 없습니다.", problems=pre)
+    if dirty and not a.accept_unstaged:
+        raise Blocked("unstaged_changes", "작업 트리 파일이 스테이징본과 다릅니다. 확인 후 --accept-unstaged로 다시 실행합니다.", files=dirty)
+    if not change:
+        emit(out | {"next": "이관할 항목이 없습니다(반복 실행 안전)."})
+    before = _verdict_view(st)
+    digests = {pid: (pk.get("impact") or {}).get("digest") for pid, pk in (st.get("packages") or {}).items()}
+    sha_before = sha256_file(project / STATE_REL)
+    arc = TP.archive_create(project, [STATE_REL], f"state-compact: {a.note.strip()}"[:300], {"engine": "product-change", "state_sha256_before": sha_before})
+    archive = {"location": arc["location"], "manifest_sha256": arc["manifest_sha256"]}
+    st["schema"] = SCHEMA_V2
+    st.setdefault("migrations", []).append({"event": "compacted", "at": now(), "note": a.note.strip(), "schema": [out["schema"]["from"], SCHEMA_V2],
+                                            "state_sha256_before": sha_before, "archive": archive})
+    problems = []
+    try:
+        save(project, st)
+        if os.environ.get("AIW_SIMULATE_COMPACT_FAIL") == "after_save":  # 테스트 전용: 자동 복구 확인
+            raise RuntimeError("(시뮬레이션) after_save 실패")
+        st2 = load(project)
+        if _verdict_view(st2) != before:
+            problems.append("펼친 상태가 이관 전과 다릅니다")
+        if {pid: (pk.get("impact") or {}).get("digest") for pid, pk in (st2.get("packages") or {}).items()} != digests:
+            problems.append("영향 digest가 이관 전과 다릅니다")
+        if any(impact_basis(pk).get("graph_integrity") for pk in (st2.get("packages") or {}).values()):
+            problems.append("영향 그래프 무결성 확인 실패")
+    except Blocked:
+        raise
+    except Exception as e:  # noqa: BLE001 — 어떤 실패든 원상 복구
+        problems.append(f"{type(e).__name__}: {e}"[:300])
+    if problems:
+        restored = TP.archive_restore_files(project, arc["location"])
+        emit(out | {"applied": False, "result": {"ok": False, "rolled_back": True, "restored": restored, "problems": problems, "archive": archive}}, 2)
+    after = {STATE_REL: sha256_file(project / STATE_REL)}
+    TP.atomic_write_bytes(Path(arc["location"]) / "AFTER.json", (json.dumps({"files": after, "at": now()}, indent=2) + "\n").encode())
+    emit(out | {"applied": True, "result": {"ok": True, "archive": archive, "after": after,
+                                            "state_bytes": {"before": before_bytes, "after": (project / STATE_REL).stat().st_size}}})
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description="/product-change helper")
     sub = ap.add_subparsers(dest="cmd", required=True)
     cmds = {"enable": cmd_enable, "plan": cmd_plan, "open": cmd_open, "amend-contract": cmd_amend, "approve-contract": cmd_approve_contract,
             "snapshot-planning": cmd_snapshot_planning, "snapshot-plan": cmd_snapshot_plan, "review": cmd_review, "check": cmd_check,
             "regression": cmd_regression, "submit-final": cmd_submit_final, "approve-final": cmd_approve_final, "finalize": cmd_finalize,
-            "resume": cmd_resume, "abandon": cmd_abandon, "status": cmd_status, "gate": cmd_gate}
+            "resume": cmd_resume, "abandon": cmd_abandon, "status": cmd_status, "gate": cmd_gate, "state-compact": cmd_state_compact}
     for name, fn in cmds.items():
         s = sub.add_parser(name)
         s.add_argument("--project", required=True)
         s.set_defaults(fn=fn)
-        if name not in ("enable", "plan", "open", "gate"):
+        if name == "state-compact":
+            s.add_argument("--apply", action="store_true"); s.add_argument("--note", default=""); s.add_argument("--restore")
+            s.add_argument("--release-archive"); s.add_argument("--accept-unstaged", action="store_true"); s.add_argument("--all", action="store_true")
+        if name not in ("enable", "plan", "open", "gate", "state-compact"):
             s.add_argument("--id", required=name != "status")
         if name in ("enable",):
             s.add_argument("--confirm", action="store_true")

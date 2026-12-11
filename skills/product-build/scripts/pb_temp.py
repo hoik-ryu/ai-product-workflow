@@ -41,6 +41,20 @@ DEFAULT_KEEP_FAILED = 2
 GRACE_SECONDS = 600  # 기록되기 전(방금 끝난) 실행을 지우지 않도록 두는 최소 유예
 CLEANUP_LOG = "CLEANUP.jsonl"
 STATE_FILES = (".ai-workflow/build.json", ".ai-workflow/design.json", ".ai-workflow/change.json")
+# 엔진이 만드는 생성 산출물(Git 제외 + 재생성 가능 또는 생명주기 정리 대상) — 정의는 여기 한 곳(두 사본 동일, 테스트가 확인).
+# /product-build 변경 판정(배치 기준선·작업 파일·범위 검사)에서 뺍니다. 프로젝트 .gitignore가 빠져도 같은 결과가 되도록 엔진이 직접 적용합니다.
+# 넣지 않는 것: 실행 폴더의 report.json·measure-spec.json(검증 기록), 계약·상태 파일, 승인 근거, 제품 경로, 패키지 사전 백업, 탐색 측정 캡처.
+GENERATED_PATTERNS = (
+    r"^\.ai-workflow/changes/[^/]+/runs/[^/]+/shots/",  # CR 화면 검증 캡처·원시 리포트
+    r"^\.ai-workflow/tmp/",                            # TEMP 저장소 안 폴백
+)
+# 기존 보호 규칙(df41ad0)과 같은 범위만 둡니다. 패키지 사전 백업(pre/)·탐색 측정 캡처(design-explore/*/shots/)는 변경 판정 대상으로 남깁니다
+# (제외 범위를 넓히면 Build 변경 검사가 완화됨 — tests/artifact_lifecycle_test.py C18).
+GENERATED_RES = tuple(re.compile(x) for x in GENERATED_PATTERNS)
+
+
+def is_generated(rel: str) -> bool:
+    return any(r.match(rel) for r in GENERATED_RES)
 
 
 class TempPathError(Exception):
@@ -490,3 +504,135 @@ def clean_cli(project: Path, apply: bool, days: int | None, release_dir: str | N
     if release_dir:
         return release(project, release_dir)
     return clean(project, apply=apply, days=days)
+
+
+# ---------------------------------------------------------------- 이관 보관소(공식 경량화 이관의 원본 보존·복구)
+# 이관 원본은 TEMP 보관 표시(KEEP.json) 폴더에 MANIFEST.json(파일별 sha256)과 함께 복사합니다. 자동 정리(temp-clean) 대상이 아닙니다.
+# 보관본 삭제(archive_release)는 모든 원본을 Git HEAD에서 같은 SHA-256으로 복구할 수 있을 때만 허용합니다(기간만으로 지우지 않음).
+ARCHIVE_PURPOSE = "state-compaction"
+ARCHIVE_FORMAT = "ai-workflow-compaction-archive/v1"
+ARCHIVE_MANIFEST = "MANIFEST.json"
+
+
+def _sha_file(p: Path) -> str:
+    h = hashlib.sha256()
+    with open(p, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def atomic_write_bytes(p: Path, data: bytes) -> None:
+    p.parent.mkdir(parents=True, exist_ok=True)
+    tmp = p.with_name(f".{p.name}.{uuid.uuid4().hex[:8]}.tmp")
+    tmp.write_bytes(data)
+    os.replace(tmp, p)
+
+
+def archive_create(project: Path, rels: list[str], note: str, meta: dict) -> dict:
+    """원본 파일들을 보관소에 복사하고 manifest를 씁니다(복사본 해시 = 원본 해시 확인). 실패하면 TempPathError."""
+    project = Path(project).resolve()
+    run = create_run(project, ARCHIVE_PURPOSE, keep=True, note=note or "state compaction archive")
+    d = Path(run["temp_dir"])
+    files = {}
+    for rel in rels:
+        src = project / rel
+        if not src.is_file() or src.is_symlink():
+            raise TempPathError("archive_source_missing", f"보관할 원본이 없습니다: {rel}")
+        dst = d / "files" / rel
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        data = src.read_bytes()
+        dst.write_bytes(data)
+        h = hashlib.sha256(data).hexdigest()
+        if _sha_file(dst) != h:
+            raise TempPathError("archive_copy_mismatch", f"보관 사본의 해시가 원본과 다릅니다: {rel}")
+        files[rel] = {"sha256": h, "bytes": len(data)}
+    man = {"format": ARCHIVE_FORMAT, "project": str(project), "created_at": _now(), "note": note, "files": files, **meta}
+    raw = (json.dumps(man, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+    (d / ARCHIVE_MANIFEST).write_bytes(raw)
+    return {"location": str(d), "manifest_sha256": hashlib.sha256(raw).hexdigest(), "files": files}
+
+
+def archive_read(project: Path, location: str, manifest_sha256: str | None = None) -> dict:
+    """보관소 manifest와 사본을 확인합니다. → {ok, manifest, problems}."""
+    d = Path(location).expanduser()
+    try:
+        raw = (d / ARCHIVE_MANIFEST).read_bytes()
+        man = json.loads(raw.decode("utf-8"))
+    except (OSError, ValueError) as e:
+        return {"ok": False, "manifest": None, "problems": [f"manifest를 읽을 수 없습니다: {e}"]}
+    probs = []
+    if man.get("format") != ARCHIVE_FORMAT or Path(man.get("project") or "").resolve() != Path(project).resolve():
+        probs.append("이 프로젝트의 이관 보관소가 아닙니다")
+    if manifest_sha256 and hashlib.sha256(raw).hexdigest() != manifest_sha256:
+        probs.append("manifest 해시가 기록과 다릅니다")
+    for rel, f in (man.get("files") or {}).items():
+        p = d / "files" / rel
+        if not p.is_file():
+            probs.append(f"보관 사본이 없습니다: {rel}")
+        elif _sha_file(p) != f.get("sha256"):
+            probs.append(f"보관 사본의 해시가 manifest와 다릅니다: {rel}")
+    return {"ok": not probs, "manifest": man, "problems": probs, "manifest_sha256": hashlib.sha256(raw).hexdigest()}
+
+
+def archive_restore_files(project: Path, location: str, rels: list[str] | None = None) -> list[str]:
+    """보관 사본을 원래 위치에 원자적으로 되돌립니다(manifest 확인 후). → 되돌린 경로."""
+    chk = archive_read(project, location)
+    if not chk["ok"]:
+        raise TempPathError("archive_invalid", "; ".join(chk["problems"][:5]))
+    out = []
+    for rel in rels if rels is not None else list(chk["manifest"]["files"]):
+        atomic_write_bytes(Path(project) / rel, (Path(location) / "files" / rel).read_bytes())
+        out.append(rel)
+    return out
+
+
+def git_head_sha256(project: Path, rel: str) -> str | None:
+    """Git HEAD에 커밋된 파일 내용의 SHA-256(없으면 None)."""
+    try:
+        p = subprocess.run(["git", "-C", str(project), "show", f"HEAD:{rel}"], capture_output=True, timeout=120)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return hashlib.sha256(p.stdout).hexdigest() if p.returncode == 0 else None
+
+
+def archive_recoverability(project: Path, location: str) -> dict:
+    """보관 원본마다 Git HEAD에서 같은 SHA-256으로 복구할 수 있는지. 해시 목록만 있는 것과 원본을 실제로 검증할 수 있는 것을 구분합니다."""
+    chk = archive_read(project, location)
+    files = (chk.get("manifest") or {}).get("files") or {}
+    rec = {rel: git_head_sha256(project, rel) == f.get("sha256") for rel, f in files.items()}
+    return {"ok": chk["ok"], "problems": chk["problems"], "git_recoverable": sorted(k for k, v in rec.items() if v),
+            "archive_only": sorted(k for k, v in rec.items() if not v), "all_git_recoverable": bool(rec) and all(rec.values())}
+
+
+def archive_release(project: Path, location: str) -> dict:
+    """보관소 삭제: 모든 원본이 Git HEAD에서 같은 SHA-256으로 복구될 때만. 아니면 지우지 않습니다(기간만으로 삭제하지 않음)."""
+    project = Path(project).resolve()
+    r = archive_recoverability(project, location)
+    if not r["ok"]:
+        raise TempPathError("archive_invalid", "; ".join(r["problems"][:5]))
+    if not r["all_git_recoverable"]:
+        raise TempPathError("archive_not_recoverable", "Git HEAD에서 같은 원본을 복구할 수 없는 파일이 있어 보관소를 지우지 않습니다: "
+                            + ", ".join(r["archive_only"][:10]))
+    d = Path(os.path.abspath(Path(location).expanduser()))
+    base = next((b for b in _project_bases(project) if _within(d, b / "kept")), None)
+    if base is None:
+        raise TempPathError("not_archive", f"이 프로젝트 TEMP 보관(kept/) 폴더가 아닙니다: {d}")
+    res = safe_remove(project, d, base / "kept")
+    log_cleanup(project, {"kind": "compaction_archive_release", "path": str(d), "bytes": res["bytes"], "failed": res["failed"][:20]})
+    return {"ok": not res["failed"], "released": str(d), "bytes_removed": res["bytes"], "failed": res["failed"],
+            "git_recoverable": r["git_recoverable"]}
+
+
+def archives(project: Path) -> list[dict]:
+    """이 프로젝트의 이관 보관소 목록(복구 가능성 포함)."""
+    out = []
+    for base in _project_bases(Path(project).resolve()):
+        for d in sorted((base / "kept" / ARCHIVE_PURPOSE).glob("*")) if (base / "kept" / ARCHIVE_PURPOSE).is_dir() else []:
+            if (d / ARCHIVE_MANIFEST).is_file():
+                r = archive_recoverability(project, str(d))
+                man = archive_read(project, str(d)).get("manifest") or {}
+                out.append({"location": str(d), "engine": man.get("engine"), "created_at": man.get("created_at"),
+                            "files": len(man.get("files") or {}), "bytes": tree_size(d), "ok": r["ok"],
+                            "all_git_recoverable": r["all_git_recoverable"], "archive_only": r["archive_only"][:10]})
+    return out

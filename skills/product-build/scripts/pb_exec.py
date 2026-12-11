@@ -20,6 +20,7 @@ from pathlib import Path
 
 from pb_core import BUILD_DIR_REL, STATE_REL, block, digest, is_protected, now, sha_file, write_owned
 from pb_scan import is_test_path
+import pb_temp as TP
 
 LOCK_REL = f"{BUILD_DIR_REL}/lock.json"
 RUNS_REL = f"{BUILD_DIR_REL}/runs"
@@ -45,10 +46,10 @@ def head_sha(project: Path) -> str:
     return git(project, "rev-parse", "HEAD").strip()
 
 
-# 다른 Skill이 만드는 자동 생성 산출물 중 변경 판정에서 뺄 경로(정확히 이것만): 화면 검증 캡처 이미지(shots/)와 TEMP 저장소 안 폴백.
+# 다른 Skill이 만드는 자동 생성 산출물 중 변경 판정에서 뺄 경로(정확히 이것만): 생명주기 모듈(pb_temp.GENERATED_PATTERNS)의 정의를 씁니다.
 # 같은 실행 폴더의 report.json·measure-spec.json, 계약·상태 파일, 승인 증거는 그대로 변경 판정 대상입니다.
-# 이 이미지들은 Git 제외·자동 정리 대상이라, 배치 도중 정리돼도 범위 밖 변경·base_conflict로 보이지 않게 합니다.
-GENERATED_RES = (re.compile(r"^\.ai-workflow/changes/[^/]+/runs/[^/]+/shots/"), re.compile(r"^\.ai-workflow/tmp/"))
+# 이 파일들은 Git 제외·자동 정리 대상이라, 배치 도중 정리돼도 범위 밖 변경·base_conflict로 보이지 않게 합니다.
+GENERATED_RES = TP.GENERATED_RES
 
 
 def _ignored(rel: str, exclude: list[str]) -> bool:
@@ -72,7 +73,8 @@ def states_now(project: Path, run: dict, exclude: list[str]) -> dict[str, str | 
     base = run["base"]["dirty"]
     cur = changed_vs(project, run["base"]["head"], exclude)
     out = {}
-    for p in set(base) | set(cur):
+    # 이전 엔진이 기준선에 기록한 생성 산출물 경로(지금은 판정 제외)는 비교하지 않습니다: 정리돼 사라져도 변경이 아닙니다
+    for p in (x for x in set(base) | set(cur) if not TP.is_generated(x)):
         now_state = cur[p] if p in cur else BASE
         if now_state != base.get(p, BASE):
             out[p] = now_state

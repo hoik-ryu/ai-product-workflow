@@ -571,8 +571,11 @@ def cmd_explore_verify(a) -> None:
                         "basis": bases[lb], "blocking": sorted({f"{x['target']}@{x['viewport']}: {b}" for x in rs for b in x["blocking"]}) + [f"컴포넌트 일관성 @{x}" for x in cB],
                         "warnings": sorted({f"{x['target']}@{x['viewport']}: {w}" for x in rs for w in x["warnings"]}),
                         "results": [{k: x[k] for k in ("target", "viewport", "requested", "actual", "method", "rendered", "console_errors", "console_samples",
-                                                        "a11y", "a11y_tool", "screenshot", "blocking", "warnings", "invalid", "detail", "extensions", "components", "fill")}
-                                    for x in rs]}
+                                                        "a11y", "a11y_tool", "screenshot", "blocking", "warnings", "invalid", "detail", "extensions", "fill")}
+                                    for x in rs],
+                        # 결과마다 컴포넌트 인스턴스 스타일을 복사하지 않고 CMP(/변형)별 대표 스타일(결과 순서의 첫 등장)만 둡니다.
+                        # 소비자는 채택 시 component_rules(pd_visual._component_rules)뿐이고 같은 규칙으로 고릅니다. 원본은 리포트에 있습니다.
+                        "component_styles": component_styles(rs)}
                 if rec["status"] == "completed":
                     write_summary(rdir, r, rec)
     ms = r.setdefault("measurements", [])
@@ -595,6 +598,16 @@ def cmd_explore_verify(a) -> None:
     else:
         out["next"] = "critique.md에 측정 스크린샷을 근거로 시각 평가를 쓰고(근거 스크린샷 항목), 비교 페이지를 사용자에게 보여 줍니다."
     emit(out, 0 if rec["status"] != "invalid" else 2)
+
+
+def component_styles(results: list[dict]) -> dict:
+    """CMP(/data-cmp-variant)별 첫 등장 스타일(결과·인스턴스 순서). 채택 근거(component_rules)와 같은 선택 규칙입니다."""
+    out: dict[str, dict] = {}
+    for x in results:
+        for c in x.get("components") or []:
+            if isinstance(c, dict) and isinstance(c.get("cmp"), str):
+                out.setdefault(c["cmp"] + (f"/{c['variant']}" if c.get("variant") else ""), {"style": c.get("style")})
+    return out
 
 
 def write_summary(rdir: Path, r: dict, rec: dict) -> None:

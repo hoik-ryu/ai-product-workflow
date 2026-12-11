@@ -835,6 +835,19 @@ def _block_on_hard(g: dict, acted: str) -> None:
               paths=c["base_conflict"], hint="의도한 변경이면 사용자 확인 후 resume --accept-changes --note로 기록하세요. 아니면 사용자가 원래대로 되돌립니다.")
 
 
+def archived_run(run: dict | None) -> dict | None:
+    """보관하는 이전 실행(run_history): 시작 기준선의 미커밋 경로 목록(base.dirty)은 개수·digest로 줄입니다.
+    기준선 목록은 진행 중 실행의 변경 판정에만 쓰이고(pb_exec), 보관본을 다시 읽는 곳은 없습니다. 나머지 기록은 그대로 둡니다."""
+    if not isinstance(run, dict) or not isinstance((run.get("base") or {}).get("dirty"), dict):
+        return run
+    from pb_core import digest as _digest
+    base = dict(run["base"])
+    dirty = base.pop("dirty")
+    base["dirty_summary"] = {"count": len(dirty), "digest": _digest(dirty),
+                             "generated_excluded": sum(1 for k in dirty if TP.is_generated(k))}
+    return dict(run, base=base)
+
+
 def _findings(g: dict) -> dict:
     c = g["since_base"]
     return {"out_of_scope": c["out_of_scope"], "test_changes": c["test_changes"], "files_changed": len(g["states"])}
@@ -851,7 +864,7 @@ def cmd_batch_start(a) -> None:
     if b["status"] in ("verified", "approved", "stale", "verify_failed") and pkg0 and pkg0["status"] == "executing" and a.batch in pkg0["rework"]:
         # 변경 패키지 계약의 재작업 배치: 새 실행으로 시작(기준 = 패키지가 바꾼 기획·디자인이 반영된 현재 작업 트리).
         # 이전 실행·검증·승인 기록은 보존하고(run_history), 최종 승인은 패키지 finalize가 다시 기록합니다.
-        b.setdefault("run_history", []).append({"archived_at": now(), "package": pkg0["id"], "status": b["status"], "run": b.get("run"),
+        b.setdefault("run_history", []).append({"archived_at": now(), "package": pkg0["id"], "status": b["status"], "run": archived_run(b.get("run")),
                                                 "verification": b.get("verification")})
         b["status"] = "planned"
     elif b["status"] != "planned":
@@ -3143,6 +3156,12 @@ def cmd_temp_dir(a) -> None:
         block(e.code, e.message)
 
 
+def cmd_state_compact(a) -> None:
+    """build.json 경량화 공식 이관(기본 dry-run). pb_compact.py와 docs/policies/artifact-retention.md v3 §6."""
+    import pb_compact as PCX
+    PCX.cmd_state_compact(project_of(a), a, _evidence_refs)
+
+
 def cmd_temp_clean(a) -> None:
     """TEMP 실행 폴더 정리: --release <폴더>(사용 완료 즉시 삭제) 또는 보관 기한이 지난 고아 폴더(기본 목록만, --apply로 삭제).
     보관 표시·사용 중·상태 파일이 참조하는 폴더는 지우지 않습니다. build.json·증거 경로는 쓰지 않습니다(docs/policies/artifact-retention.md)."""
@@ -3270,6 +3289,9 @@ def main() -> None:
     s = add("temp-dir", cmd_temp_dir)
     s.add_argument("--purpose"); s.add_argument("--keep", action="store_true"); s.add_argument("--note", default="")
     s.add_argument("--location", choices=("auto", "outside", "repo"), default="auto"); s.add_argument("--mark-keep")
+    s = add("state-compact", cmd_state_compact)
+    s.add_argument("--apply", action="store_true"); s.add_argument("--note", default=""); s.add_argument("--restore")
+    s.add_argument("--release-archive"); s.add_argument("--accept-unstaged", action="store_true")
     s = add("temp-clean", cmd_temp_clean)
     s.add_argument("--apply", action="store_true"); s.add_argument("--days", type=int); s.add_argument("--release")
     a = ap.parse_args()

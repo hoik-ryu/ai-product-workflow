@@ -33,7 +33,9 @@ from pd_core import (  # noqa: E402
 PD_IMPORTS = ("blocks_by_heading", "field_line", "planning_ids", "preflight", "read_gate", "read_text", "screen_info",
               "strip_comments", "strip_fences", "table_rows", "active_package", "package_contract_valid", "risk_tags", "required_risk_tags")
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2  # 새 상태 파일. 2 = 사례 이력(case_history)의 실행 공통 정보를 case_runs로 정규화(읽기 시 원래 모양으로 펼침)
+SUPPORTED_SCHEMAS = (1, 2)  # 1 = 이전 형식(그대로 읽고 그대로 씀). 1→2는 공식 이관(state-compact)으로만
+CASE_RUN_FIELDS = ("tree", "code", "at", "valid", "batch", "mode")  # 같은 실행의 모든 사례 기록에 반복되던 값
 PLAN_FORMAT = 1
 STATE_REL = ".ai-workflow/build.json"
 BUILD_DIR_REL = ".ai-workflow/build"
@@ -158,7 +160,10 @@ def load_state(project: Path) -> dict | None:
     probs = state_problems(st)
     if probs:
         block("invalid_state", "상태 파일 구조가 올바르지 않습니다. 자동으로 고치지 않습니다.", problems=probs)
-    return st
+    try:
+        return expand_case_history(st)
+    except (KeyError, TypeError, IndexError, ValueError) as e:
+        block("invalid_state", f"사례 이력(case_history·case_runs)을 읽을 수 없습니다({type(e).__name__}: {e}). 자동으로 고치지 않습니다.")
 
 
 def read_design_state(project: Path) -> dict:
@@ -178,8 +183,8 @@ def state_problems(st) -> list[str]:
     if not isinstance(st, dict):
         return ["최상위가 객체가 아닙니다"]
     probs = []
-    if st.get("schema_version") != SCHEMA_VERSION:
-        probs.append(f"schema_version이 {SCHEMA_VERSION}이 아닙니다(현재: {st.get('schema_version')!r}) — 이 엔진 버전이 지원하지 않습니다")
+    if st.get("schema_version") not in SUPPORTED_SCHEMAS:
+        probs.append(f"schema_version이 {'·'.join(map(str, SUPPORTED_SCHEMAS))}이 아닙니다(현재: {st.get('schema_version')!r}) — 이 엔진 버전이 지원하지 않습니다")
     plan = st.get("plan")
     if not isinstance(plan, dict) or plan.get("status") not in PLAN_STATUSES or not isinstance(plan.get("revision"), int):
         probs.append("plan.status·revision이 올바르지 않습니다")
@@ -229,7 +234,103 @@ def new_state(engine_ref: str | None) -> dict:
 
 def save_state(project: Path, st: dict) -> None:
     st["updated_at"] = now()
-    write_owned(project, STATE_REL, json.dumps(st, ensure_ascii=False, indent=2) + "\n")
+    write_owned(project, STATE_REL, json.dumps(compact_case_history(st), ensure_ascii=False, indent=2) + "\n")
+
+
+# ---------------------------------------------------------------- 사례 이력 정규화(schema 2, M4)
+# 같은 검증 실행의 사례 기록마다 반복되던 실행 정보(트리·코드·시각·유효·배치·모드)는 case_runs[실행 ID]에 한 번만 둡니다.
+# 사례 기록에는 실행 ID·결과·테스트 해시만 남고, 실행 정보와 다른 값·없는 값은 기록마다 그대로 둡니다(o·m).
+# 테스트 사본 경로(test_copy)는 내용 주소 규칙(blobs/<test_sha><확장자>)과 같으면 생략하고, 다르면(이전 형식 경로·없음) 그대로 둡니다.
+# 고정 증거(pinned)는 원래 모양 그대로입니다. 읽을 때 원래 기록으로 펼치므로 판정 코드(classify_e3·case_records 등)는 바뀌지 않습니다.
+# 저장 전에 사례마다 펼친 결과가 원래와 같은지 확인하고, 다르면 그 사례는 원래 모양으로 씁니다(무손실).
+CASE_FORMAT = 2
+_BLOBS_REL = f"{BUILD_DIR_REL}/evidence/blobs"
+
+
+def _derived_copy(test_sha, file) -> str | None:
+    return f"{_BLOBS_REL}/{test_sha}{Path(file).suffix}" if test_sha and file else None
+
+
+def _compact_record(r: dict, runs: dict, file) -> dict:
+    if not isinstance(r, dict) or not isinstance(r.get("run"), str):
+        return {"full": r}
+    base = runs.setdefault(r["run"], {k: r[k] for k in CASE_RUN_FIELDS if k in r})
+    c = {"run": r["run"], "status": r.get("status"), "test_sha": r.get("test_sha")}
+    o = {k: r[k] for k in CASE_RUN_FIELDS if k in r and (k not in base or base[k] != r[k])}
+    m = [k for k in CASE_RUN_FIELDS if k not in r and k in base]
+    if o:
+        c["o"] = o
+    if m:
+        c["m"] = m
+    if "test_copy" not in r:
+        c["m"] = c.get("m", []) + ["test_copy"]
+    elif r["test_copy"] != _derived_copy(r.get("test_sha"), file) or r["test_copy"] is None:
+        c["test_copy"] = r["test_copy"]
+    extra = {k: v for k, v in r.items() if k not in CASE_RUN_FIELDS + ("run", "status", "test_sha", "test_copy")}
+    if extra:
+        c["x"] = extra
+    for k in ("status", "test_sha"):
+        if k not in r:
+            c["m"] = c.get("m", []) + [k]
+            c.pop(k)
+    return c
+
+
+def _expand_record(c: dict, runs: dict, file) -> dict:
+    if "full" in c:
+        return c["full"]
+    miss = set(c.get("m") or [])
+    r = {"run": c["run"]}
+    base = runs.get(c["run"]) or {}
+    for k in ("tree", "code"):
+        if k not in miss and (k in (c.get("o") or {}) or k in base):
+            r[k] = (c.get("o") or {}).get(k, base.get(k))
+    for k in ("test_sha",):
+        if k not in miss:
+            r[k] = c.get(k)
+    if "test_copy" not in miss:
+        r["test_copy"] = c["test_copy"] if "test_copy" in c else _derived_copy(c.get("test_sha"), file)
+    if "status" not in miss:
+        r["status"] = c.get("status")
+    for k in ("at", "valid", "batch", "mode"):
+        if k not in miss and (k in (c.get("o") or {}) or k in base):
+            r[k] = (c.get("o") or {}).get(k, base.get(k))
+    r.update(c.get("x") or {})
+    return r
+
+
+def compact_case_history(st: dict) -> dict:
+    """저장용 사본(schema 2만 정규화). 원래 상태 객체는 바꾸지 않습니다."""
+    if st.get("schema_version") != 2 or not isinstance(st.get("case_history"), dict):
+        return st
+    out = dict(st)
+    runs: dict = {}
+    hist = {}
+    for cid, h in st["case_history"].items():
+        if not isinstance(h, dict) or not isinstance(h.get("records"), list):
+            hist[cid] = h
+            continue
+        trial: dict = {k: dict(v) for k, v in runs.items()}
+        recs = [_compact_record(r, trial, h.get("file")) for r in h["records"]]
+        if [_expand_record(c, trial, h.get("file")) for c in recs] == h["records"]:
+            runs = trial
+            hist[cid] = {k: v for k, v in h.items() if k != "records"} | {"format": CASE_FORMAT, "records": recs}
+        else:
+            hist[cid] = h  # 펼친 결과가 다르면 원래 모양 그대로(무손실 보장)
+    used = {c["run"] for h in hist.values() if isinstance(h, dict) and h.get("format") == CASE_FORMAT for c in h["records"] if "run" in c}
+    out["case_history"] = hist
+    out["case_runs"] = {k: runs[k] for k in sorted(runs) if k in used}  # 어떤 기록도 가리키지 않는 실행 정보는 남기지 않음
+    return out
+
+
+def expand_case_history(st: dict) -> dict:
+    """읽기: format 2 사례의 기록을 원래 모양으로 펼칩니다(case_runs는 메모리에서 뺌 — 저장 때 다시 만듦)."""
+    runs = st.pop("case_runs", None) or {}
+    for cid, h in (st.get("case_history") or {}).items():
+        if isinstance(h, dict) and h.get("format") == CASE_FORMAT:
+            h["records"] = [_expand_record(c, runs, h.get("file")) for c in h["records"]]
+            h.pop("format")
+    return st
 
 
 def add_history(st: dict, target: str, event: str, revision: int | None = None, note: str = "") -> None:

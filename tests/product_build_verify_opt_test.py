@@ -286,7 +286,8 @@ def s9_prune(d):
     st2 = ev_stats(d)
     code3, ck = pb(d, "check")
     stale = {k: v["status"] for k, v in (ck.get("batches") or {}).items() if v["status"] in ("stale", "outdated")}
-    hist = X.bstate(d).get("case_history") or {}
+    import pb_core as PCm  # schema 2(사례 이력 정규화) 파일도 원래 기록 모양으로 펼쳐 모든 테스트 사본 경로를 확인
+    hist = PCm.expand_case_history(X.bstate(d)).get("case_history") or {}
     copies = [r.get("test_copy") for h in hist.values() for r in (h.get("records") or []) + [x for pn in h.get("pinned") or [] for x in (pn.get("red"), pn.get("green")) if x]
               if r.get("test_copy")]
     check("V10a 증거 정리 dry-run은 아무것도 지우지 않음(대상·용량만 표시)", code == 0 and not dry["applied"] and st1 == st0 and dry["remove"]["runs_count"] > 0, dry)

@@ -32,6 +32,10 @@ CHANGES_REL = ".ai-workflow/changes"
 SHOTS_DIR = "shots"
 RUNNING_MARK = ".running.json"  # shots/ 안(Git 제외): 측정 중 표시(pid). 프로세스가 없으면 중단된 실행으로 봅니다
 TERMINAL = ("approved", "cancelled")
+REPORT_V2 = "design-change-report/v2"  # 엔진이 쓰는 요약 리포트(판정 입력만, 결과당 한 줄)
+RAW_NAME = "report.raw.json"  # 어댑터 원시 리포트(shots/ 안 = Git 제외·생명주기 정리 대상)
+JUDGE_VERSION = 1  # judge()·parse() 규칙 버전(요약본 판정 재현의 기준)
+CONSOLE_SAMPLES = 20
 MEASURE_ENTRY = "__pd_measure.html"
 MEASURE_TSX = "src/__pd_measure.tsx"
 MEASURE_CONFIG = "vite.pdmeasure.config.ts"
@@ -194,12 +198,15 @@ def judge(r: dict, expected_images: list[dict], where: str) -> tuple[list[str], 
 
 
 def parse(path: Path, run_id: str, rdir: Path, spec: dict, expected: dict) -> dict:
+    """어댑터 원시 리포트(design-explore-report/v1) 또는 엔진 요약 리포트(design-change-report/v2)를 같은 규칙으로 판정합니다.
+    v2는 v1의 판정 입력 필드만 같은 이름으로 담은 부분집합이고, 스크린샷은 측정 시점에 엔진이 확인한 기록(경로·해시·크기)입니다."""
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
     except (json.JSONDecodeError, UnicodeDecodeError) as e:
         raise MS.ReportError(f"JSON 해석 실패: {e}")
-    if not isinstance(data, dict) or data.get("format") != MS.REPORT_FORMAT:
+    if not isinstance(data, dict) or data.get("format") not in (MS.REPORT_FORMAT, REPORT_V2):
         raise MS.ReportError(f"{MS.REPORT_FORMAT} 형식이 아닙니다")
+    v2 = data["format"] == REPORT_V2
     if data.get("run_id") != run_id:
         raise MS.ReportError("리포트의 run_id가 이번 실행과 다릅니다(이전 결과 재사용 의심)")
     if data.get("status", "completed") == "not_run":
@@ -230,7 +237,12 @@ def parse(path: Path, run_id: str, rdir: Path, spec: dict, expected: dict) -> di
             invalid.append(f"{key[1]}/{key[0]}@{vp['name']}: viewport_mismatch")
         shot = r.get("screenshot")
         shot_rec = None
-        if isinstance(shot, str) and not shot.startswith("/") and ".." not in Path(shot).parts and (rdir / shot).is_file():
+        if v2:  # 측정(또는 이관) 시점에 엔진이 파일을 확인한 기록: 해시가 있으면 있던 것, 없으면(정리된 뒤 이관) 없는 것으로 판정
+            if isinstance(shot, dict) and isinstance(shot.get("path"), str) and shot.get("sha256"):
+                shot_rec = {k: shot.get(k) for k in ("path", "sha256", "width", "height")}
+            else:
+                W.append("screenshot_missing")
+        elif isinstance(shot, str) and not shot.startswith("/") and ".." not in Path(shot).parts and (rdir / shot).is_file():
             fmt, sw_, sh_ = RF.sniff((rdir / shot).read_bytes()[:4096])
             shot_rec = {"path": shot, "sha256": sha256_file(rdir / shot), "width": sw_, "height": sh_}
         else:
@@ -245,8 +257,101 @@ def parse(path: Path, run_id: str, rdir: Path, spec: dict, expected: dict) -> di
             "results": out, "invalid": invalid}
 
 
-def verify_screens(project: Path, st: dict, cid: str, screens: list[str] | None, expected_images: dict, timeout: int = 600) -> dict:
-    """영향 화면 검증. 반환 status: completed(측정 완료 — passed 여부 별도) | not_run | invalid."""
+# ---------------------------------------------------------------- 요약 리포트(v2): 판정 입력만 남긴 엔진 기록
+_IMG_KEYS = ("src", "natural", "box", "visible", "complete", "object_fit", "clipped_by")
+_INTER_KEYS = ("name", "element", "passed", "core")
+
+
+def _slim_result(r: dict, p: dict) -> dict:
+    """원시 결과 1개 → 판정에 쓰이는 필드만(이름 그대로). change 모드가 읽지 않는 layout.components·touch·fixed·elements,
+    명세와 같은 viewport_requested, 결과마다 반복되는 method·a11y_tool은 남기지 않습니다(원시 파일·머리말에 있음)."""
+    out = {k: r[k] for k in ("variant", "target", "viewport") if k in r}
+    if isinstance(r.get("viewport_actual"), dict):
+        out["viewport_actual"] = {k: r["viewport_actual"][k] for k in ("width", "height", "dpr") if k in r["viewport_actual"]}
+    out["rendered"] = r.get("rendered")
+    ce = r.get("console_errors")
+    out["console_errors"] = p["console_errors"]  # 개수(판정은 개수로 함). 내용은 앞 20개만
+    if isinstance(ce, list) and ce:
+        out["console_samples"] = [str(x)[:300] for x in ce[:CONSOLE_SAMPLES]]
+    if r.get("a11y") is not None:
+        out["a11y"] = r["a11y"]
+    if r.get("interactions"):
+        out["interactions"] = [{k: x[k] for k in _INTER_KEYS if k in x} for x in r["interactions"]]
+    for k in ("overflow", "clipped"):
+        if isinstance(r.get(k), bool):
+            out[k] = r[k]
+    if "touch_target_violations" in r:
+        out["touch_target_violations"] = r["touch_target_violations"]
+    if isinstance(r.get("layout"), dict):
+        out["layout"] = {k: r["layout"][k] for k in ("scroll_width", "client_width") if k in r["layout"]}
+    if r.get("images") is not None:
+        out["images"] = [{k: im[k] for k in _IMG_KEYS if k in im} for im in r["images"]]
+    # 판정에 쓴 스크린샷 기록(경로·해시·크기). 파일이 없던 경우에도 어댑터가 적은 경로는 남깁니다(해시 없음 = 판정상 없음)
+    out["screenshot"] = p["screenshot"] or ({"path": r["screenshot"], "sha256": None} if isinstance(r.get("screenshot"), str) else None)
+    out["blocking"], out["warnings"] = p["blocking"], p["warnings"]
+    return out
+
+
+def results_digest(parsed: dict) -> str:
+    """결과별 판정 요약 digest: 이전 실행과 판정이 같으면 같은 값(결과 변화 없음 표시용)."""
+    import hashlib
+    rows = sorted([x["screen"], x["state"], x["viewport"], sorted(x["blocking"]), sorted(x["warnings"])] for x in parsed["results"])
+    return hashlib.sha256(json.dumps([rows, sorted(parsed["invalid"])], ensure_ascii=False).encode()).hexdigest()
+
+
+def summarize(raw: dict, parsed: dict, spec_sha: str | None, raw_sha: str, raw_bytes: int) -> dict:
+    res = raw.get("results") or []
+    tools = sorted({str(r.get("a11y_tool")) for r in res if r.get("a11y_tool")})
+    methods = sorted({str(r.get("method")) for r in res if r.get("method")})
+    return {"format": REPORT_V2, "run_id": raw.get("run_id"), "round": raw.get("round"), "status": "completed",
+            "tool": raw.get("tool"), "browser": raw.get("browser"), "method": raw.get("method") or (methods[0] if len(methods) == 1 else methods),
+            "a11y_tool": tools[0] if len(tools) == 1 else tools, "spec_sha256": spec_sha, "judge_version": JUDGE_VERSION,
+            "source": {"format": raw.get("format"), "raw_sha256": raw_sha, "raw_bytes": raw_bytes, "raw_path": f"{SHOTS_DIR}/{RAW_NAME}"},
+            "results_digest": results_digest(parsed),
+            "results": [_slim_result(r, p) for r, p in zip(res, parsed["results"])]}
+
+
+def dump_report(rep: dict) -> str:
+    """결과당 한 줄(검토 도구에서 diff를 볼 수 있는 크기). 그대로 JSON입니다."""
+    head = json.dumps({k: v for k, v in rep.items() if k != "results"}, ensure_ascii=False, separators=(",", ":"))
+    rows = ",\n".join(json.dumps(x, ensure_ascii=False, separators=(",", ":")) for x in rep["results"])
+    return head[:-1] + ',"results":[\n' + rows + "\n]}\n"
+
+
+def compact_report(rp: Path, run_id: str, rdir: Path, spec: dict, expected: dict, parsed: dict) -> dict:
+    """원시 리포트 → 요약 리포트(v2). 요약본으로 다시 판정한 결과가 원시 판정과 완전히 같을 때만 바꿉니다.
+    같으면 원시 파일은 shots/report.raw.json(Git 제외)으로 옮기고 report.json 자리에 요약본을 씁니다. 다르면 아무것도 바꾸지 않습니다."""
+    from pd_core import sha256_bytes
+    raw_b = rp.read_bytes()
+    info = {"raw_sha256": sha256_bytes(raw_b), "raw_bytes": len(raw_b)}
+    try:
+        raw = json.loads(raw_b.decode("utf-8"))
+        spec_p = rdir / MS.SPEC_NAME
+        summ = summarize(raw, parsed, sha256_file(spec_p) if spec_p.is_file() else None, info["raw_sha256"], len(raw_b))
+        tmp = rdir / ".report.v2.tmp"
+        tmp.write_text(dump_report(summ), encoding="utf-8")
+        try:
+            again = parse(tmp, run_id, rdir, spec, expected)
+        except MS.ReportError as e:
+            tmp.unlink(missing_ok=True)
+            return info | {"status": "skipped", "reason": f"요약본 판정 실패: {e}"[:200]}
+        if again != parsed:
+            tmp.unlink(missing_ok=True)
+            return info | {"status": "skipped", "reason": "요약본 판정이 원시 판정과 다릅니다(원시 리포트를 그대로 둠)"}
+        _mark_shots(rdir, None)
+        os.replace(rp, rdir / SHOTS_DIR / RAW_NAME)
+        os.replace(tmp, rp)
+    except (OSError, ValueError) as e:
+        return info | {"status": "skipped", "reason": f"{type(e).__name__}: {e}"[:200]}
+    return info | {"status": "compacted", "format": REPORT_V2, "bytes": rp.stat().st_size, "results_digest": summ["results_digest"]}
+
+
+def verify_screens(project: Path, st: dict, cid: str, screens: list[str] | None, expected_images: dict, timeout: int = 600,
+                   keep_raw: str = "") -> dict:
+    """영향 화면 검증. 반환 status: completed(측정 완료 — passed 여부 별도) | not_run | invalid.
+    원시 리포트 처리(docs/policies/artifact-retention.md §5.4): 원시 측정 → 판정 → 요약본(v2) 작성 → 요약본으로 판정 재현·동일 확인 →
+    해시 기록 → 원시 리포트는 shots/report.raw.json(Git 제외). 상태 저장 뒤 정리(prune_change_runs)가 필요 없는 원시 파일을 지웁니다
+    (통과한 실행 = 즉시, 실패·무효 실행 = 실패 보존 규칙, keep_raw(사용자 요청 사유)가 있으면 실행이 대체될 때까지 보존)."""
     sett = MS.measure_settings(st)
     states = manifest_states(project)
     targets = sorted(states) if screens is None else [s for s in screens if s in states]
@@ -297,15 +402,30 @@ def verify_screens(project: Path, st: dict, cid: str, screens: list[str] | None,
         rep = parse(rp, run_id, rdir, spec, expected_images)
     except MS.ReportError as e:
         return rec | {"status": "invalid", "reason": f"리포트 형식 오류: {e}", "report_sha256": sha256_file(rp)}
+    legacy = os.environ.get("PD_SIMULATE_LEGACY_REPORT") == "1"  # 테스트 전용: 이전 엔진(원시 리포트·결과별 상태 기록) 흉내 — 이관 검증용
+    comp = compact_report(rp, run_id, rdir, spec, expected_images, rep) if rep["status"] == "completed" and not legacy else None
     rec |= {"report_sha256": sha256_file(rp), "spec_sha256": sha256_file(rdir / MS.SPEC_NAME), "tool": rep.get("tool"), "browser": rep.get("browser")}
+    if comp is not None:
+        rec["report_format"] = REPORT_V2 if comp["status"] == "compacted" else MS.REPORT_FORMAT
+        rec["raw_report"] = {"sha256": comp["raw_sha256"], "bytes": comp["raw_bytes"],
+                             "path": str((rdir / SHOTS_DIR / RAW_NAME).relative_to(project)) if comp["status"] == "compacted" else rec["report"],
+                             **({"keep": keep_raw.strip()[:300]} if keep_raw.strip() else {}),
+                             **({"compaction_skipped": comp["reason"]} if comp["status"] != "compacted" else {})}
+        if comp.get("results_digest"):
+            rec["results_digest"] = comp["results_digest"]
     if rep["status"] == "not_run":
         return rec | {"status": "not_run", "reason": rep["reason"]}
-    if rep["invalid"]:
-        return rec | {"status": "invalid", "reason": "측정 환경 불일치: " + "; ".join(rep["invalid"][:6]), "results": rep["results"]}
+    counts = {"results": len(rep["results"]), "with_blocking": sum(1 for x in rep["results"] if x["blocking"]),
+              "with_warnings": sum(1 for x in rep["results"] if x["warnings"])}
+    if rep["invalid"]:  # 결과별 상세는 리포트에 있습니다(상태에는 요약만)
+        return rec | {"status": "invalid", "reason": "측정 환경 불일치: " + "; ".join(rep["invalid"][:6]), "invalid": rep["invalid"][:20], "counts": counts}
     blocking = sorted({f"{x['screen']}/{x['state']}@{x['viewport']}: {b}" for x in rep["results"] for b in x["blocking"]})
     warnings = sorted({f"{x['screen']}/{x['state']}@{x['viewport']}: {w}" for x in rep["results"] for w in x["warnings"]})
+    if legacy:
+        return rec | {"status": "completed", "passed": not blocking, "blocking": blocking, "warnings": warnings[:40],
+                      "results": rep["results"], "measured": len(rep["results"])}
     return rec | {"status": "completed", "passed": not blocking, "blocking": blocking, "warnings": warnings[:40],
-                  "results": rep["results"], "measured": len(rep["results"])}
+                  **({"warnings_total": len(warnings)} if len(warnings) > 40 else {}), "counts": counts, "measured": len(rep["results"])}
 
 
 # ---------------------------------------------------------------- 산출물 생명주기(CR 화면 검증 실행)
@@ -383,6 +503,11 @@ def prune_change_runs(project: Path, st: dict, cr_ids: list[str] | None = None, 
         for d in runs:
             if d.name in refs:
                 kept[d.name] = "referenced"
+                why_raw = raw_report_needed(cr, d.name)
+                if why_raw is None and (d / SHOTS_DIR / RAW_NAME).is_file() and not _run_running(d):
+                    plan.append((d, "raw", "raw_report_recorded"))  # 판정·해시가 기록된 실행의 원시 리포트(요약본이 판정 근거)
+                elif why_raw and (d / SHOTS_DIR / RAW_NAME).is_file():
+                    out.setdefault("raw_kept", {})[f"{cid}/{d.name}"] = why_raw
                 continue
             if _run_running(d):
                 kept[d.name] = "running"
@@ -406,23 +531,139 @@ def prune_change_runs(project: Path, st: dict, cr_ids: list[str] | None = None, 
             kept[d.name] = "recent_failure"
         plan += [(d, "all", "old_failure") for d in failed[sett["keep_failed"]:]]
     if busy:
-        plan = [(d, "shots", why + "(build_busy: 기록 파일 삭제 보류)") for d, _, why in plan]
+        plan = [(d, m if m == "raw" else "shots", why + ("" if m == "raw" else "(build_busy: 기록 파일 삭제 보류)")) for d, m, why in plan]
     out["plan"] = [{"run": str(d.relative_to(project)), "mode": m, "why": w} for d, m, w in plan][:200]
+    out["raw_removed"] = []
     if not apply:
         return out
     out["applied"] = True
     results = []
     for d, mode, why in plan:
-        target = d / SHOTS_DIR if mode == "shots" else d
+        target = d / SHOTS_DIR if mode == "shots" else d / SHOTS_DIR / RAW_NAME if mode == "raw" else d
         r = TP.safe_remove(project, target, root)
         results.append(r)
         rel = str(d.relative_to(project))
         if r["failed"]:
+            continue
+        if mode == "raw":
+            if r["removed_files"]:
+                out["raw_removed"].append(rel)
             continue
         (out["shots_only"] if mode == "shots" or r["skipped_tracked"] else out["removed_runs"]).append(rel)
     m = TP.merge_results(results)
     out.update(bytes_removed=m["bytes"], failed=m["failed"][:50], skipped_tracked=m["skipped_tracked"])
     if plan:
         TP.log_cleanup(project, {"kind": "change_runs", "removed": out["removed_runs"][:50], "shots_only": out["shots_only"][:50],
+                                 "raw_removed": out["raw_removed"][:50],
                                  "bytes": m["bytes"], "skipped_tracked": m["skipped_tracked"], "failed": m["failed"][:20]})
+    return out
+
+
+def _sv_rec(rec) -> dict:
+    return ((rec or {}).get("screen_verification") or {}) if isinstance(rec, dict) else {}
+
+
+def raw_report_needed(cr: dict, run_id: str) -> str | None:
+    """원시 리포트(shots/report.raw.json)를 남겨야 하는 이유(없으면 None = 지워도 됨).
+    - 사용자 요청 보존(change verify --keep-raw-report "<사유>"): 실행이 대체될 때까지
+    - 진행 중 CR의 현재 검증이 실패·무효(실패 분석): 다음 검증 전까지(이후에는 실패 실행 보존 규칙 keep_failed)
+    - 요약본을 만들지 못한 실행(compaction_skipped): 원시 파일이 report.json 자체라 여기서 다루지 않음
+    통과해 판정·해시가 기록된 실행, 승인·제출 기록이 가리키는 실행은 요약본으로 판정을 재현하므로 원시 파일이 필요 없습니다."""
+    for rec in (cr.get("verification"), cr.get("submitted")):
+        sv = _sv_rec(rec)
+        if sv.get("run_id") != run_id:
+            continue
+        if (sv.get("raw_report") or {}).get("keep"):
+            return "user_requested"
+        if rec is cr.get("verification") and cr.get("status") not in TERMINAL and not (sv.get("status") == "completed" and sv.get("passed")):
+            return "failure_analysis"
+    return None
+
+
+# ---------------------------------------------------------------- 증거 무결성(M0): 기록된 해시 ↔ 지금 파일
+INTEGRITY_OK = ("ok", "compacted_ok")
+
+
+def _integrity_refs(st: dict, cr_ids: list[str] | None = None) -> list[dict]:
+    """무결성 검사 대상: 현재 검증·제출(진행 중 CR = required), 승인 체인(approved = 과거 승인, 소급 차단 없음),
+    이전 제출 이력(superseded = 대체된 제출, 정리됐으면 정보). 같은 실행은 가장 강한 역할로 한 번만."""
+    items = ((st.get("changes") or {}).get("items") or {})
+    chain = ((st.get("changes") or {}).get("chain") or [])
+    refs: dict[tuple, dict] = {}
+    rank = {"required": 3, "approved": 2, "superseded": 1}
+
+    def add(cid, sv, role, source):
+        if not isinstance(sv, dict) or not sv.get("run_id") or not sv.get("report_sha256"):
+            return
+        if cr_ids and cid not in cr_ids:
+            return
+        k = (cid, sv["run_id"])
+        cur = refs.get(k)
+        if cur is None or rank[role] > rank[cur["role"]]:
+            refs[k] = {"cr": cid, "run_id": sv["run_id"], "role": role, "sources": (cur or {}).get("sources", []) + [source],
+                       "report_sha256": sv.get("report_sha256"), "spec_sha256": sv.get("spec_sha256") or (cur or {}).get("spec_sha256"),
+                       "raw_report": sv.get("raw_report") or (cur or {}).get("raw_report")}
+        else:
+            cur["sources"].append(source)
+            cur["spec_sha256"] = cur.get("spec_sha256") or sv.get("spec_sha256")
+            cur["raw_report"] = cur.get("raw_report") or sv.get("raw_report")
+    for a in chain:
+        add(a.get("cr"), a.get("screen_verification"), "approved", f"chain:{a.get('id')}")
+    for cid, cr in items.items():
+        if not isinstance(cr, dict) or cr.get("status") == "cancelled":
+            continue
+        active = cr.get("status") not in TERMINAL
+        add(cid, _sv_rec(cr.get("verification")), "required" if active else "approved", "verification")
+        add(cid, _sv_rec(cr.get("submitted")), "required" if active else "approved", "submitted")
+        for i, h in enumerate(cr.get("submission_history") or []):
+            add(cid, _sv_rec((h or {}).get("submitted")), "superseded", f"submission_history[{i}]")
+    return sorted(refs.values(), key=lambda x: (x["cr"], x["run_id"]))
+
+
+def _file_state(p: Path, want: str | None, comp: dict | None) -> str:
+    if not p.is_file():
+        return "missing"
+    h = sha256_file(p)
+    if h == want:
+        return "ok"
+    if comp and comp.get("original_sha256") == want and comp.get("compact_sha256") == h:
+        return "compacted_ok"  # 공식 이관(artifact-compact)으로 요약본이 된 파일: 원래 해시 = 기록된 해시, 지금 해시 = 이관 기록
+    return "modified"
+
+
+def evidence_integrity(project: Path, st: dict, cr_ids: list[str] | None = None) -> dict:
+    """참조 중인 화면 검증 증거(report.json·measure-spec.json)의 지금 파일 해시를 기록과 대조합니다.
+    상태: ok / missing / modified / compacted_ok(공식 이관 기록으로 확인). 이미지(shots/)는 Git 제외·정리 대상이라 검사하지 않습니다.
+    원시 리포트(shots/report.raw.json): 의도적으로 정리됨(raw_cleaned) / 보존 중(raw_present) / 보존 요청인데 없음(raw_missing, 경고) —
+    필수 증거가 아니므로 차단 사유가 아닙니다. 결과의 violations는 required(진행 중 CR) 증거만, warnings는 과거 승인·대체된 제출입니다."""
+    items = ((st.get("changes") or {}).get("items") or {})
+    out = {"checked": 0, "entries": [], "violations": [], "warnings": []}
+    for ref in _integrity_refs(st, cr_ids):
+        cr = items.get(ref["cr"]) or {}
+        rdir = project / CHANGES_REL / ref["cr"] / "runs" / ref["run_id"]
+        comp = ((cr.get("evidence_compaction") or {}).get(ref["run_id"])) or None
+        e = {"cr": ref["cr"], "run_id": ref["run_id"], "role": ref["role"], "sources": ref["sources"],
+             "report": _file_state(rdir / MS.REPORT_NAME, ref["report_sha256"], comp)}
+        if ref.get("spec_sha256"):
+            e["spec"] = _file_state(rdir / MS.SPEC_NAME, ref["spec_sha256"], None)
+        raw = ref.get("raw_report")
+        if raw and raw.get("path") and raw.get("path") != str((rdir / MS.REPORT_NAME).relative_to(project)):
+            present = (project / raw["path"]).is_file()
+            e["raw"] = "raw_present" if present else ("raw_missing" if raw.get("keep") else "raw_cleaned")
+        out["checked"] += 1
+        out["entries"].append(e)
+        bad = [k for k in ("report", "spec") if e.get(k) and e[k] not in INTEGRITY_OK]
+        if ref["role"] == "superseded" and e["report"] == "missing":
+            e["note"] = "대체된 제출의 실행이 정리됨(정보)"
+            continue
+        msg = [f"{ref['cr']}/{ref['run_id']} {k}: {e[k]}" for k in bad] + ([f"{ref['cr']}/{ref['run_id']} raw: 보존 요청된 원시 리포트가 없습니다"]
+                                                                          if e.get("raw") == "raw_missing" else [])
+        if not msg:
+            continue
+        if ref["role"] == "required" and bad:
+            out["violations"] += [m for m in msg if " raw:" not in m]
+            out["warnings"] += [m for m in msg if " raw:" in m]
+        else:
+            out["warnings"] += [m + (" (과거 승인 — 소급 차단 없음)" if ref["role"] == "approved" else "") for m in msg]
+    out["ok"] = not out["violations"]
     return out

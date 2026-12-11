@@ -1381,6 +1381,10 @@ def _status_cmd(project: Path, st: dict, a) -> None:
         d = cr_diff(project, st, cr)
         ver = cr.get("verification") or {}
         out["cr"] = cr
+        import pd_screens as SCR
+        ig = SCR.evidence_integrity(project, st, [a.id])
+        if ig["checked"]:
+            out["evidence_integrity"] = {k: ig[k] for k in ("ok", "checked", "violations", "warnings", "entries")}
         out["live"] = {"changed_files": d["files"], "changed_assets": d["assets"], "diff_digest": d["digest"],
                        "verification_fresh": bool(ver) and ver.get("diff_digest") == d["digest"] and ver.get("result") == "pass"}
     else:
@@ -1923,9 +1927,10 @@ def _artifact_cleanup(project: Path, st: dict, ids: list[str] | None) -> dict | 
         r = SCR.prune_change_runs(project, st, ids)
     except Exception as e:  # noqa: BLE001 — 정리 실패 격리
         return {"warning": "artifact_cleanup_failed", "error": f"{type(e).__name__}: {e}"[:200], "retry": "다음 change verify·approve 또는 artifact-clean --apply"}
-    if not (r.get("removed_runs") or r.get("shots_only") or r.get("failed")):
+    if not (r.get("removed_runs") or r.get("shots_only") or r.get("raw_removed") or r.get("failed")):
         return None
-    out = {"removed_runs": len(r["removed_runs"]), "shots_only": len(r["shots_only"]), "bytes_removed": r["bytes_removed"]}
+    out = {"removed_runs": len(r["removed_runs"]), "shots_only": len(r["shots_only"]), "raw_reports_removed": len(r.get("raw_removed") or []),
+           "bytes_removed": r["bytes_removed"]}
     if r.get("failed"):
         out |= {"warning": "artifact_cleanup_partial", "failed": r["failed"][:5], "retry": "다음 정리 때 다시 시도합니다"}
     return out
@@ -2008,7 +2013,8 @@ def _screen_check(project: Path, st: dict, cr: dict, ev: dict, a) -> dict:
         e = reg.get(cp["to"]) or {}
         for sid in (d.get("screens") or all_screens):
             expected.setdefault(sid, []).append({"stem": Path(d["path"]).stem, "width": e.get("width"), "height": e.get("height"), "asset": cp["to"]})
-    sv = SCR.verify_screens(project, st, cr["id"], cr["scope"].get("screens"), expected, a.timeout)
+    sv = SCR.verify_screens(project, st, cr["id"], cr["scope"].get("screens"), expected, a.timeout,
+                            keep_raw=getattr(a, "keep_raw_report", "") or "")
     waiver = (getattr(a, "screen_waiver", "") or "").strip()
     ok = sv["status"] in ("completed", "not_applicable") and sv["passed"]
     if not ok and waiver and sv["status"] in ("not_run", "invalid"):
@@ -2028,6 +2034,16 @@ def _require_fresh_verification(cr: dict, d: dict) -> None:
         block("verification_stale", "검증 이후 파일이 바뀌었습니다. change verify를 다시 실행하세요.")
 
 
+def _require_evidence_integrity(project: Path, st: dict, cr: dict) -> None:
+    """진행 중 CR의 제출·승인: 검증·제출 기록이 가리키는 화면 검증 증거(report.json·measure-spec.json)가 기록된 해시와 같아야 합니다(M0).
+    과거 승인 체인의 증거는 여기서 막지 않습니다(check·status 경고)."""
+    import pd_screens as SCR
+    ig = SCR.evidence_integrity(project, st, [cr["id"]])
+    if ig["violations"]:
+        block("evidence_integrity", "검증 증거 파일이 기록된 해시와 다르거나 없습니다. 증거를 복원하거나 change verify를 다시 실행하세요.",
+              violations=ig["violations"], entries=[e for e in ig["entries"] if e["role"] == "required"])
+
+
 def _package_status(project: Path, pid: str | None) -> str | None:
     """/product-change 패키지 상태(읽기 전용)."""
     try:
@@ -2045,6 +2061,7 @@ def _submit_cmd(project: Path, st: dict, a) -> None:
     ev = _evaluate(project, st, cr)
     _blocking_eval(project, st, cr, ev)
     _require_fresh_verification(cr, ev["diff"])
+    _require_evidence_integrity(project, st, cr)
     snap = _change_snapshot(project, st, cr, ev, eff)
     cr["submitted"] = snap | {"at": now(), "diff_digest": ev["diff"]["digest"], "digest": digest(snap)}
     cr["status"] = "awaiting_confirmation"
@@ -2166,6 +2183,7 @@ def _approve_cmd(project: Path, st: dict, a) -> None:
         block("changed_since_submit", "제출한 뒤 파일·자산이 바뀌었습니다. 다시 verify → submit 하세요.")
     _blocking_eval(project, st, cr, ev)
     _require_fresh_verification(cr, ev["diff"])
+    _require_evidence_integrity(project, st, cr)
     snap = _change_snapshot(project, st, cr, ev, eff)
     if digest(snap) != sub.get("digest"):
         block("changed_since_submit", "제출한 뒤 승인 기준 스냅샷(자산·권리 기록 등)이 바뀌었습니다. 다시 verify → submit 하세요.")

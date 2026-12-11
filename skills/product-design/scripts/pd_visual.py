@@ -670,7 +670,12 @@ def _component_rules(project: Path, r: dict, ch: dict) -> dict:
         if run.get("status") != "completed":
             continue
         for lb in ch["variants"]:
-            for x in ((run.get("variants") or {}).get(lb) or {}).get("results") or []:
+            v = (run.get("variants") or {}).get(lb) or {}
+            if isinstance(v.get("component_styles"), dict):  # 현재 형식: 시안별 대표 스타일(같은 첫 등장 규칙)
+                for key, cs in v["component_styles"].items():
+                    out.setdefault(key, {"variant": lb, "style": (cs or {}).get("style"), "run_id": run["run_id"]})
+                continue
+            for x in v.get("results") or []:  # 이전 형식: 결과마다 복사한 components
                 for c in x.get("components") or []:
                     out.setdefault(c["cmp"] + (f"/{c['variant']}" if c.get("variant") else ""), {"variant": lb, "style": c.get("style"), "run_id": run["run_id"]})
         break
